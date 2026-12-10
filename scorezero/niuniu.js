@@ -51,10 +51,34 @@ export function newGame(players,ownerId,session){
 const whole=(value,min,max)=>Number.isInteger(value)&&value>=min&&value<=max;
 const everyHandOpen=game=>game.players.every(p=>game.hands[p.id]?.revealed.every(Boolean));
 
+export function revealCards(game,actions,actor){
+  const banker=Boolean(actor && game.banker===actor);
+  const participant=game.players.some(p=>p.id===actor);
+  if(game.stage!=='reveal') throw new Error('目前無法執行這個操作');
+  const hands={...game.hands};
+  let changed=false;
+  for(const {type,playerId,index} of actions){
+    const all=type==='forceAll' && banker;
+    if(!all && (type!=='reveal' || !(banker || (participant && actor===playerId)))){
+      throw new Error('目前無法執行這個操作');
+    }
+    for(const id of all?Object.keys(hands):[playerId]){
+      const hand=hands[id];
+      if(!hand) continue;
+      const revealed=hand.revealed.map((open,i)=>open || all || index==null || i===index);
+      if(revealed.some((open,i)=>open!==hand.revealed[i])){
+        hands[id]={...hand,revealed};
+        changed=true;
+      }
+    }
+  }
+  return changed?{...game,hands}:game;
+}
+
 export function playGame(current,action,{actor,owner,scores}){
+  if(action.type==='reveal' || action.type==='forceAll') return revealCards(current,[action],actor);
   const game=JSON.parse(JSON.stringify(current));
   const banker=!!actor&&game.banker===actor;
-  const participant=game.players.some(p=>p.id===actor);
   const {stage}=game;
   const {type}=action;
   const {settings}=game;
@@ -82,16 +106,6 @@ export function playGame(current,action,{actor,owner,scores}){
     game.round++;
     game.stage='reveal';
     game.settled=null;
-    return game;
-  }
-  if(type==='reveal'&&stage==='reveal'&&(banker||(participant&&actor===action.playerId))){
-    const hand=game.hands[action.playerId];
-    if(hand && action.index==null) hand.revealed.fill(true);
-    else if(hand&&whole(action.index,0,4)) hand.revealed[action.index]=true;
-    return game;
-  }
-  if(type==='forceAll'&&banker&&stage==='reveal'){
-    for(const hand of Object.values(game.hands)) hand.revealed.fill(true);
     return game;
   }
   if(type==='settle'&&stage==='reveal'&&banker){

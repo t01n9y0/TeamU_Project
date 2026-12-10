@@ -1,7 +1,7 @@
 import { initializeApp } from 'https://www.gstatic.com/firebasejs/12.0.0/firebase-app.js';
-import { getFirestore, doc, getDoc, getDocFromServer, getDocs, getDocsFromServer, collection, onSnapshot, serverTimestamp, query, orderBy, writeBatch, runTransaction } from 'https://www.gstatic.com/firebasejs/12.0.0/firebase-firestore.js';
+import { FieldPath, getFirestore, doc, getDoc, getDocFromServer, getDocs, getDocsFromServer, collection, onSnapshot, serverTimestamp, query, orderBy, writeBatch, runTransaction } from 'https://www.gstatic.com/firebasejs/12.0.0/firebase-firestore.js';
 
-import { newGame, playGame, gameView } from './niuniu.js?v=beta16';
+import { newGame, playGame, revealCards, gameView } from './niuniu.js?v=beta17';
 
 const firebaseConfig = {
   apiKey: "AIzaSyBy1ViD4JUwfYCttJPB6iLvGNk3JOh5pwc",
@@ -15,8 +15,8 @@ const firebaseConfig = {
 
 const app = initializeApp(firebaseConfig);
 const db = getFirestore(app);
-const VERSION = 'ScoreZero beta16';
-const ROOM_VERSIONS = [VERSION, 'ScoreZero beta15', 'ScoreZero beta14', 'ScoreZero beta13', 'ScoreZero beta12'];
+const VERSION = 'ScoreZero beta17';
+const ROOM_VERSIONS = [VERSION, 'ScoreZero beta16', 'ScoreZero beta15', 'ScoreZero beta14', 'ScoreZero beta13', 'ScoreZero beta12'];
 const DEVICE_KEY = 'scorezero_device_id_beta12';
 const LAST_ROOM_KEY = 'scorezero_last_room_beta12';
 const LAST_NICKNAME_KEY = 'scorezero_last_nickname';
@@ -69,7 +69,11 @@ function toast(t,type=''){
   state.toast=t; state.toastType=type; render();
   toastTimer=setTimeout(()=>{state.toast=''; state.toastType=''; render();},type?1400:2200);
 }
-function clearSubs(){ roomSync?.sources.forEach(source=>source.unsubscribe?.()); roomSync=null; }
+function clearSubs(){
+  roomSync?.sources.forEach(source=>source.unsubscribe?.());
+  clearTimeout(roomSync?.reveals.timer);
+  roomSync=null;
+}
 function sortPlayers(players){ return [...players].sort((a,b)=>(a.order||0)-(b.order||0)); }
 function calcScores(room){
   const byId = Object.fromEntries(room.rawPlayers.map(p=>{
@@ -96,6 +100,20 @@ document.addEventListener('visibilitychange', async () => {
   }
 });
 window.addEventListener('online',()=>{ void refreshRoom(); });
+
+let overlayTouchY=null;
+document.addEventListener('touchstart',event=>{
+  overlayTouchY=event.touches.length===1 && event.target.closest?.('.modal,.niuOverlay')?event.touches[0].clientY:null;
+},{passive:true});
+document.addEventListener('touchmove',event=>{
+  if(overlayTouchY===null || event.touches.length!==1 || !event.cancelable) return;
+  const y=event.touches[0].clientY;
+  const delta=y-overlayTouchY;
+  overlayTouchY=y;
+  const viewport=event.target.closest?.('.sheet,.niuOverlay');
+  if(!viewport || (delta>0 && viewport.scrollTop<=0) ||
+    (delta<0 && viewport.scrollTop+viewport.clientHeight>=viewport.scrollHeight-1)) event.preventDefault();
+},{passive:false});
 
 function withNetworkTimeout(promise,message){
   let timer;
@@ -132,7 +150,7 @@ function subscribeRoom(code, initialData={}, initialPlayers=[]){
   calcScores(room);
   Object.assign(state,{room,pendingRecord:null,scoreAnimation:null,scoreSending:false,refreshing:false,manageDraft:null});
   const sync={
-    room, committed:new Map(),
+    room, committed:new Map(), reveals:{queued:[],sending:[],timer:null},
     sources:[
       {ref:roomRef(code),read:getDocFromServer,apply:applyRoomSnapshot},
       {ref:playerQuery(code),read:getDocsFromServer,apply:applyPlayerSnapshot},
@@ -159,7 +177,7 @@ function watchRoom(sync){
       if(roomSync!==sync) return;
       source.unsubscribe=null;
       console.warn('房間即時同步中斷',error);
-      toast('即時同步中斷，請按「重新整理」');
+      toast('即時同步中斷，請按「重新載入」');
     });
   }
 }
@@ -173,7 +191,9 @@ function applyRoomSnapshot(sync,snapshot){
   }
   const wasAuto=autoBalanceOn();
   const generation=sync.room.scoreGeneration||'';
+  const previousGame=sync.room.niuniu;
   Object.assign(sync.room,data);
+  if(sameRevealRound(previousGame,data.niuniu)) sync.room.niuniu=mergeOpenCards(data.niuniu,previousGame);
   if(generation!==(data.scoreGeneration||'')){
     sync.committed.clear();
     state.quickDraft={}; state.quickTouched={}; state.pendingRecord=null; state.recordEdit=null;
@@ -221,6 +241,7 @@ function applyRecordSnapshot(sync,snapshot){
 async function refreshRoom(manual=false){
   const sync=roomSync;
   if(!sync || state.refreshing) return;
+  const previous=manual?new Map([['sum',total()],...sync.room.players.map(p=>[p.id,p.score])]):null;
   state.refreshing=true;
   if(manual) render();
   watchRoom(sync);
@@ -239,7 +260,14 @@ async function refreshRoom(manual=false){
     if(roomSync!==sync) break;
   }
   if(message) toast(message);
-  else if(manual) toast(results.every(result=>result.status==='fulfilled')?'已更新房間與分數':'部分資料未能更新，請確認連線後再試');
+  else if(manual){
+    const complete=results.every(result=>result.status==='fulfilled');
+    if(complete){
+      const values=[['sum',total()],...sync.room.players.map(p=>[p.id,p.score])];
+      state.scoreAnimation={from:new Map(values.map(([id,end])=>[id,{start:previous.get(id)??end,end}])),started:performance.now(),flip:true};
+    }
+    toast(complete?'已重新載入房間與分數':'部分資料未能載入，請確認連線後再試');
+  }
   else render();
 }
 
@@ -258,12 +286,13 @@ function render(){
   const focusedInput=document.activeElement?.closest?.('#app input[id]');
   const selection=focusedInput && [focusedInput.id,focusedInput.selectionStart,focusedInput.selectionEnd];
   const sheetScroll=$('.modal')?.dataset.modal===state.modal ? $('.sheet')?.scrollTop : 0;
-  const game=state.screen==='room' ? state.room?.niuniu : null;
+  const game=state.screen==='room' ? displayedNiuGame(roomSync) : null;
   const oldOverlay=$('.niuOverlay');
   const keepOverlay=!!game && oldOverlay?.dataset.niuSession===game.session && oldOverlay?.dataset.niuStage===game.stage;
   const niuScroll=keepOverlay?oldOverlay.scrollTop:0;
   const wrap=game?' inert':'';
   document.body.classList.toggle('light',state.light);
+  document.body.classList.toggle('overlayOpen',Boolean(game||state.modal));
   $('#app').innerHTML = `<div class="wrap"${wrap}>${views[state.screen]()}</div>${state.toast?`<div class="toast ${state.toastType||''}" role="status">${esc(state.toast)}</div>`:''}${!game&&state.modal?modals[state.modal]():''}${game?gameView(game,roomPlayerId(state.room),isOwner(),esc,fmt):''}${state.loading?loadingView(state.loading):''}`;
   const modal=$('.modal');
   if(modal) modal.dataset.modal=state.modal;
@@ -286,8 +315,9 @@ let scoreFrame;
 function animateScores(){
   cancelAnimationFrame(scoreFrame);
   const animation=state.scoreAnimation;
-  if(!animation || window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
-  const duration=680;
+  if(!animation) return;
+  if(window.matchMedia('(prefers-reduced-motion: reduce)').matches){ state.scoreAnimation=null; return; }
+  const duration=animation.flip?520:680;
   const targets=$$('[data-score-value]').filter(el=>animation.from.has(el.dataset.scoreValue));
   function draw(now){
     const elapsed=Math.max(0,now-animation.started);
@@ -295,6 +325,14 @@ function animateScores(){
     const eased=1-(1-progress)**3;
     targets.forEach(el=>{
       const {start,end}=animation.from.get(el.dataset.scoreValue);
+      if(animation.flip){
+        const outgoing=progress<0.5;
+        const angle=outgoing?progress*-160:(1-progress)*160;
+        el.textContent=fmt(outgoing?start:end);
+        el.style.transform=progress===1?'':`perspective(180px) rotateX(${angle}deg)`;
+        el.style.opacity=progress===1?'':String(1-0.34*Math.sin(Math.PI*progress));
+        return;
+      }
       const value=progress===1 ? end : Math.round(start+(end-start)*eased);
       el.textContent=fmt(value);
       el.style.transform=progress===1 ? '' : `scale(${1+0.18*Math.sin(Math.PI*progress)**2})`;
@@ -335,6 +373,7 @@ function bindEntranceArtwork(){
 }
 
 const RELEASES = [
+  ['beta17','調整玩家管理與房主轉移，重新載入時分數會翻動。改善視窗捲動及妞妞開牌反應。'],
   ['beta16','改善送分與分數同步，新增房內重新整理。5 秒內防止重複送出相同分數。全房玩家可調整快速鍵，儲存後自動排序。房主可在玩家管理中轉移權限。'],
   ['beta15','妞妞顯示最大牌與比牌結果，無妞改稱無點。'],
   ['beta14','新增多人同步的妞妞玩法。'],
@@ -349,7 +388,9 @@ const views = {
     if(!r) return `<div class="hero"><div class="brand">載入中...</div></div>`;
     const sum = total();
     const ownerBadge = isOwner()?'<button class="pill crownTrigger" data-niu-action="crown" aria-label="房主皇冠">👑 房主</button>':'<span class="pill">玩家</span>';
-    return `<div class="topbar"><div><button class="roomTitleBtn" ${isOwner()?'data-act="editRoomName" title="點擊修改房名"':''}>${esc(r.name||'記分房')}${isOwner()?' <span>✏️</span>':''}</button><div class="sub">房號 ${r.code}　${ownerBadge}</div></div><div class="topbarActions"><button class="secondary small" data-act="refreshRoom" ${state.refreshing?'disabled':''}>${state.refreshing?'更新中…':'重新整理'}</button><button class="secondary small" data-act="home">返回大廳</button></div></div>
+    const invited=r.ownerTransfer && !isOwner() && roomPlayerId(r)===r.ownerTransfer.playerId;
+    return `<div class="topbar"><div><button class="roomTitleBtn" ${isOwner()?'data-act="editRoomName" title="點擊修改房名"':''}>${esc(r.name||'記分房')}${isOwner()?' <span>✏️</span>':''}</button><div class="sub">房號 ${r.code}　${ownerBadge}</div></div><div class="topbarActions"><button class="small reloadRoom" data-act="refreshRoom" ${state.refreshing?'disabled':''}>${state.refreshing?'載入中…':'重新載入'}</button><button class="small roomLobby" data-act="home">返回大廳</button></div></div>
+    ${invited?'<div class="card ownerInvite"><span>房主邀請你接任</span><button class="small" data-act="acceptOwner">接任房主</button></div>':''}
     <div class="card scoreCard"><div class="scoreHead"><div class="scoreTitleLine"><h3>目前分數</h3><div class="scoreSumMini ${sum===0?'sumGood':'sumBad'}">總和 <span data-score-value="sum">${fmt(sum)}</span></div></div><span class="pill">${r.players.length} 位玩家</span></div>${[...r.players].sort((a,b)=>b.score-a.score).map(p=>`<div class="player"><div class="pname">${esc(p.name)}<div class="sub">起始 ${p.startScore||0}</div></div><div class="pscore ${scoreClass(p.score)}" data-score-value="${esc(p.id)}">${fmt(p.score)}</div></div>`).join('')}</div>
     <div class="card"><div class="quickHead"><h3>快速計分</h3>${isOwner()?`<button class="secondary small" data-act="toggleAutoBalance" aria-pressed="${autoBalanceOn()}">自動計算：${autoBalanceOn()?'開啟':'關閉'}</button>`:''}</div><div class="quickRows">${r.players.map(p=>quickRow(p)).join('')}</div><button style="width:100%" data-act="submitQuick">提交</button><button style="width:100%;margin-top:8px" class="secondary" data-act="clearQuick">清空快速計分</button></div>
     <div class="card bottomActions"><button class="secondary" data-act="openPlayers">玩家</button><button class="secondary" data-act="openHistory">紀錄</button><button class="secondary" data-act="toggleAwake">${state.awake?'關閉常亮':'螢幕常亮'}</button><button class="secondary" data-act="toggleLight">${state.light?'關燈':'開燈'}</button>${isOwner()?'<button class="danger" data-act="clearRoomRecords">清除本局</button><button class="danger" data-act="closeRoom">關閉房間</button>':''}</div>`;
@@ -373,23 +414,18 @@ const modals = {
     const {room,manageDraft:draft}=state;
     const owner=isOwner();
     const playerRows=room.players.map(p=>{
-      const values=draft.players[p.id];
       const id=esc(p.id);
       const ownSeat=p.id===room.ownerPlayerId;
-      const canTransfer=Boolean(p.playerDeviceId && p.playerDeviceId!==deviceId);
+      const invited=room.ownerTransfer?.playerId===p.id;
       return `<div class="managedPlayer">
-        <div class="playerEdit">
-          <input id="name-${id}" data-name="${id}" aria-label="${esc(p.name)} 暱稱" value="${esc(owner?values?.name??p.name:p.name)}" ${owner?'':'disabled'}>
-          <input id="start-${id}" data-start="${id}" aria-label="${esc(p.name)} 起始分數" type="number" step="any" inputmode="decimal" value="${esc(owner?values?.start??p.startScore:p.startScore)}" ${owner?'':'disabled'}>
-        </div>
-        ${ownSeat?'<span class="pill">房主</span>':owner?`<div class="playerActions"><button class="secondary small" data-transfer="${id}" ${canTransfer?'':'disabled'}>轉移房主</button><button class="danger small" data-remplayer="${id}">移除</button></div>`:''}
+        <input id="name-${id}" data-name="${id}" aria-label="${esc(p.name)} 暱稱" value="${esc(owner?draft.players[p.id]??p.name:p.name)}" ${owner?'':'disabled'}>
+        ${ownSeat?'<span class="pill">房主</span>':owner?`<div class="playerActions">${invited?'<button class="secondary small" data-act="cancelOwner">取消轉移</button>':`<button class="secondary small" data-transfer="${id}">轉移房主</button>`}<button class="danger small" data-remplayer="${id}">移除</button></div>`:''}
       </div>`;
     }).join('');
     return `<div class="modal"><div class="sheet"><div class="sheetHead"><h2>玩家管理</h2><button class="secondary closeX" data-act="closeModal" aria-label="關閉">×</button></div>
-      ${owner?'<p class="muted">可將房主轉移給已用自己的裝置加入房間的玩家。</p>':''}
       ${playerRows}
-      ${owner?`<div class="playerEdit"><input id="newPlayer" placeholder="新增玩家暱稱" value="${esc(draft.newName)}"><input id="newStart" aria-label="新增玩家起始分數" type="number" step="any" inputmode="decimal" value="${esc(draft.newStart)}"></div><button class="manageSave" data-act="savePlayers">儲存玩家</button>`:''}
-      <div class="divider"></div><h3>快速鍵設定</h3><p class="muted">全房共用，最多 5 個，可填 0。儲存後會依數值由大到小排列。</p>
+      ${owner?`<div class="playerEdit"><input id="newPlayer" placeholder="新增玩家暱稱" value="${esc(draft.newName)}"><input id="newStart" aria-label="新增玩家起始分數" placeholder="起始分數" type="number" step="any" inputmode="decimal" value="${esc(draft.newStart)}"></div><button class="manageSave" data-act="savePlayers">儲存玩家</button>`:''}
+      <div class="divider"></div><h3>快速鍵設定</h3>
       <div class="quickSettingGrid">${quickSettingInputs()}</div><button class="manageSave" data-act="saveQuickSettings">儲存快速鍵</button>
     </div></div>`;
   },
@@ -435,15 +471,16 @@ function selectedJoinHtml(selected=state.lobbyRooms.find(r=>r.code===state.selec
   const name=state.joinName.trim();
   let content;
   if(!name) content='<p class="muted">請先輸入暱稱。</p>';
-  else if(isOwnerName(selected,state.selectedPlayers||[],name)) content='<p class="muted">暱稱不能和房主相同。若你是房主，請用原裝置返回房間。</p>';
+  else if(selected.ownerDeviceId!==deviceId && isOwnerName(selected,state.selectedPlayers||[],name)) content='<p class="muted">暱稱不能和房主相同。若你是房主，請用原裝置返回房間。</p>';
   else if(!state.selectedPlayers && !state.selectedPlayersError) content='<p class="muted">確認玩家暱稱中…</p>';
   else {
-    const matches=state.selectedPlayers?.some(p=>String(p.name||'').trim()===name);
-    const password=matches?'':`<div class="field"><label for="joinCode">房號密碼</label><input id="joinCode" inputmode="numeric" maxlength="4" placeholder="輸入房號" value="${esc(state.joinPreviewCode)}"></div>`;
+    const match=state.selectedPlayers?.find(p=>String(p.name||'').trim()===name);
+    const password=joinCodeNeeded(match)?`<div class="field"><label for="joinCode">房號密碼</label><input id="joinCode" inputmode="numeric" maxlength="4" placeholder="輸入房號" value="${esc(state.joinPreviewCode)}"></div>`:'';
     content=`${password}<button class="secondary joinAction" data-act="joinRoom">加入選擇房間</button>`;
   }
   return `${content}<button class="secondary small" data-act="clearJoinSelect">取消選擇房間</button>`;
 }
+function joinCodeNeeded(player){ return !player || Boolean(player.playerDeviceId && player.playerDeviceId!==deviceId); }
 let lobbyRequest=0;
 let selectedRoomRequest=0;
 async function loadLobbyRooms(){
@@ -542,8 +579,7 @@ function bind(){
   $$('[data-transfer]').forEach(b=>b.onclick=()=>act('transferOwner',b.dataset.transfer));
   if(state.modal==='players' && state.manageDraft){
     const draft=state.manageDraft;
-    $$('[data-name]').forEach(input=>input.oninput=()=>{ (draft.players[input.dataset.name]??={}).name=input.value; });
-    $$('[data-start]').forEach(input=>input.oninput=()=>{ (draft.players[input.dataset.start]??={}).start=input.value; });
+    $$('[data-name]').forEach(input=>input.oninput=()=>{ draft.players[input.dataset.name]=input.value; });
     $$('[data-quick-setting]').forEach(input=>input.oninput=()=>{ draft.quick[Number(input.dataset.quickSetting)]=input.value; });
     const newName=$('#newPlayer'); if(newName) newName.oninput=()=>{ draft.newName=newName.value; };
     const newStart=$('#newStart'); if(newStart) newStart.oninput=()=>{ draft.newStart=newStart.value; };
@@ -565,7 +601,7 @@ function bind(){
   bindJoinFields();
   $$('[data-roompick]').forEach(b=>b.onclick=()=>selectLobbyRoom(b.dataset.roompick));
 }
-let crownCount=0, crownTimer, niuPending=false;
+let crownCount=0, crownTimer;
 const niuSeatKey=code=>`scorezero_niuniu_seat_${code}`;
 
 function roomPlayerId(room){
@@ -575,10 +611,92 @@ function roomPlayerId(room){
   return id===room.ownerPlayerId ? null : id;
 }
 
+function sameRevealRound(a,b){
+  return a?.stage==='reveal' && b?.stage==='reveal' && a.session===b.session && a.round===b.round;
+}
+
+function mergeOpenCards(game,confirmed){
+  let changed=false;
+  const hands={...game.hands};
+  for(const [id,hand] of Object.entries(hands)){
+    const revealed=hand.revealed.map((open,i)=>open||Boolean(confirmed.hands[id]?.revealed[i]));
+    if(revealed.some((open,i)=>open!==hand.revealed[i])){
+      hands[id]={...hand,revealed};
+      changed=true;
+    }
+  }
+  return changed?{...game,hands}:game;
+}
+
+function displayedNiuGame(sync){
+  const game=sync?.room.niuniu;
+  if(game?.stage!=='reveal') return game;
+  const actor=roomPlayerId(sync.room);
+  const actions=[...sync.reveals.sending,...sync.reveals.queued]
+    .filter(move=>move.actor===actor && sameRevealRound(move.game,game));
+  if(!actions.length) return game;
+  return revealCards(game,actions.map(move=>move.action),actor);
+}
+
+function queueNiuReveal(sync,action){
+  const game=displayedNiuGame(sync);
+  if(game?.stage!=='reveal') return;
+  if(navigator.onLine===false) return toast('目前離線，請恢復連線後再開牌');
+  const actor=roomPlayerId(sync.room);
+  try{
+    if(revealCards(game,[action],actor)===game) return;
+  }catch(error){ toast(error.message); return; }
+  sync.reveals.queued.push({game,action,actor});
+  render();
+  scheduleNiuReveals(sync);
+}
+
+function scheduleNiuReveals(sync){
+  const group=sync.reveals;
+  if(group.timer || group.sending.length || !group.queued.length) return;
+  group.timer=setTimeout(()=>{ group.timer=null; void flushNiuReveals(sync); },50);
+}
+
+async function flushNiuReveals(sync){
+  if(roomSync!==sync) return;
+  const {room,reveals:group}=sync;
+  const expected=room.niuniu;
+  group.sending=group.queued.splice(0).filter(move=>sameRevealRound(move.game,expected));
+  if(!group.sending.length) return;
+  const ref=roomRef(room.code);
+  try{
+    const confirmed=await runTransaction(db,async transaction=>{
+      const fresh=(await transaction.get(ref)).data();
+      if(!fresh || !roomIsActive(fresh) || !sameRevealRound(expected,fresh.niuniu)) return null;
+      const game=fresh.niuniu;
+      const actor=roomPlayerId({...fresh,code:room.code});
+      const actions=group.sending.filter(move=>move.actor===actor).map(move=>move.action);
+      const next=revealCards(game,actions,actor);
+      if(next!==game){
+        const fields=Object.entries(next.hands).filter(([id,hand])=>hand!==game.hands[id])
+          .flatMap(([id,hand])=>[new FieldPath('niuniu','hands',id,'revealed'),hand.revealed]);
+        const activity=roomActivity();
+        transaction.update(ref,'lastActiveAtMs',activity.lastActiveAtMs,'expiresAtMs',activity.expiresAtMs,...fields);
+      }
+      return next;
+    });
+    if(roomSync===sync && sameRevealRound(room.niuniu,confirmed)) room.niuniu=mergeOpenCards(room.niuniu,confirmed);
+  }catch(error){
+    console.warn('妞妞開牌同步失敗',error);
+    if(roomSync===sync) toast('開牌同步失敗，請再點一次');
+  }finally{
+    group.sending=[];
+    if(roomSync===sync){ render(); scheduleNiuReveals(sync); }
+  }
+}
+
 async function niuAction(type,params={}){
   if(type==='lobby'){ leaveRoom(); render(); return; }
-  const active=state.room;
-  if(!active||niuPending) return;
+  const sync=roomSync;
+  if(!sync || sync.niuPending) return;
+  if(type==='reveal' || type==='forceAll') return queueNiuReveal(sync,{type,...params});
+  if(type==='settle' && (sync.reveals.queued.length || sync.reveals.sending.length)) return;
+  const active=sync.room;
   if(type==='crown'){
     if(!isOwner()||active.niuniu) return;
     clearTimeout(crownTimer);
@@ -592,7 +710,8 @@ async function niuAction(type,params={}){
   const {code,niuniu:expected}=active;
   const ref=roomRef(code);
   const actor=roomPlayerId(active);
-  niuPending=true;
+  sync.niuPending=type;
+  if(type!=='crown') render();
   try{
     await runTransaction(db,async transaction=>{
       const room=(await transaction.get(ref)).data();
@@ -639,11 +758,20 @@ async function niuAction(type,params={}){
   }catch(error){
     console.error(error);
     if(state.room?.code===code) toast(error.code?'妞妞同步失敗，請再試一次':(error.message||'妞妞同步失敗'));
-  }finally{ niuPending=false; }
+  }finally{
+    sync.niuPending=null;
+    if(roomSync===sync) render();
+  }
 }
 
 function bindNiuniu(previous,scroll){
   $('.niuOverlay').scrollTop=scroll;
+  const settle=$('.niuOverlay [data-niu-action="settle"]');
+  const {queued,sending}=roomSync.reveals;
+  if(settle && !settle.disabled && (queued.length || sending.length)){
+    settle.disabled=true;
+    settle.textContent='開牌同步中…';
+  }
   $$('[data-niu-card]').forEach(button=>button.onclick=()=>{
     const [playerId,index]=button.dataset.niuCard.split(':');
     niuAction('reveal',{playerId,index:Number(index)});
@@ -652,6 +780,11 @@ function bindNiuniu(previous,scroll){
   const setup=$('#niuSettings');
   const next=$('#niuNext');
   const game=state.room.niuniu;
+  const pending=roomSync.niuPending;
+  const pendingButton=pending==='configure'?setup?.querySelector('button.gold'):
+    pending==='nextRound'?next?.querySelector('button.gold'):
+      pending?document.querySelector(`.niuOverlay [data-niu-action="${pending}"]`):null;
+  if(pendingButton){ pendingButton.disabled=true; pendingButton.textContent='同步中…'; }
   if(setup){
     for(const key of ['bankerMode','fixedBanker','deckMode']) setup.elements[key].value=game.settings[key];
     setup.onsubmit=event=>{
@@ -748,7 +881,7 @@ async function act(a,id){
     if(a==='toggleAwake'){ await setAwake(!state.awake); render(); }
     if(a==='clearQuick'){ state.quickDraft={}; state.quickTouched={}; render(); }
     if(a==='openPlayers'){
-      state.manageDraft={players:{},quick:quickValues().map(String),newName:'',newStart:'0'};
+      state.manageDraft={players:{},quick:quickValues().map(String),newName:'',newStart:''};
       state.modal='players'; render();
     }
     if(a==='refreshRoom') await refreshRoom(true);
@@ -770,6 +903,8 @@ async function act(a,id){
     if(a==='savePlayers') await savePlayers();
     if(a==='saveQuickSettings') await saveQuickSettings();
     if(a==='transferOwner') await transferOwner(id);
+    if(a==='acceptOwner') await acceptOwner();
+    if(a==='cancelOwner') await cancelOwnerTransfer();
     if(a==='removePlayer') await removePlayer(id);
     if(a==='deleteRecord') await deleteRecord(id);
     if(a==='saveRecordEdit') await saveRecordEdit();
@@ -894,17 +1029,18 @@ async function joinRoom(){
       const players=ps.docs.map(d=>({...d.data(),id:d.id}));
       if(room.ownerDeviceId!==deviceId && isOwnerName(room,players,name)) return {error:'暱稱不能和房主相同。若你是房主，請返回房間。'};
       const existing=players.find(p=>String(p.name||'').trim()===name);
-      if(selected && !existing && typed!==c) return {error:typed?'房號密碼錯誤':'請輸入 4 碼房號'};
+      if(selected && joinCodeNeeded(existing) && typed!==c) return {error:typed?'房號密碼錯誤':'請輸入 4 碼房號'};
       if(!existing){
         const now=Date.now();
         transaction.set(doc(playersRef(c),newPlayerId),{
           name,startScore:Number(room.defaultStart||0),startGeneration:room.startGeneration||'',
           order:now,joinedAt:serverTimestamp(),joinedAtMs:now,playerDeviceId:deviceId
         });
-      }else if(!existing.playerDeviceId){
+      }else if(existing.id!==room.ownerPlayerId && existing.playerDeviceId!==deviceId){
         const player=await transaction.get(doc(playersRef(c),existing.id));
         if(!player.exists()) return {error:'玩家名單已變更，請再加入一次'};
-        if(!player.data().playerDeviceId) transaction.update(player.ref,{playerDeviceId:deviceId});
+        if(selected && joinCodeNeeded(player.data()) && typed!==c) return {error:'請輸入 4 碼房號'};
+        transaction.update(player.ref,{playerDeviceId:deviceId});
       }
       const activity=roomActivity();
       transaction.update(ref,activity);
@@ -1032,32 +1168,30 @@ async function saveRecordEdit(){
 async function savePlayers(){
   if(!isOwner()) return toast('只有房主可以修改玩家');
   const active=state.room;
-  const {code,startGeneration}=active;
+  const {code}=active;
   const draft=state.manageDraft;
   const current=active.players.map(p=>({
     id:p.id,
-    name:(draft.players[p.id]?.name??p.name).trim(),
-    startScore:readPoints(draft.players[p.id]?.start??p.startScore)
+    name:(draft.players[p.id]??p.name).trim()
   }));
   const newName=draft.newName.trim();
   const newStart=readPoints(draft.newStart);
   const names=current.map(p=>p.name).concat(newName?[newName]:[]);
   if(names.some(name=>!name)) return toast('玩家暱稱不可空白');
   if(new Set(names).size!==names.length) return toast('玩家暱稱不可重複');
-  if(current.some(p=>!Number.isFinite(p.startScore)) || !Number.isFinite(newStart)) return toast('請確認起始分數格式');
+  if(!Number.isFinite(newStart)) return toast('請確認起始分數格式');
   const newId=uid();
   await runTransaction(db,async transaction=>{
     const ref=roomRef(code);
     const snapshot=await transaction.get(ref);
     const room=snapshot.data();
     if(room?.ownerDeviceId!==deviceId || !roomIsActive(room)) throw new Error('只有目前的房主可以修改');
-    if((room.startGeneration||'')!==(startGeneration||'')) throw new Error('計分已清空，請重新開啟玩家設定');
     const actual=await getDocs(playersRef(code));
     const seenIds=new Set(current.map(p=>p.id));
     const addedNames=actual.docs.filter(d=>!seenIds.has(d.id)).map(d=>String(d.data().name).trim());
     if(addedNames.some(name=>names.includes(name))) throw new Error('有玩家剛加入且暱稱重複，請重新開啟玩家設定');
-    current.forEach(({id,name,startScore})=>{
-      transaction.update(doc(playersRef(code),id),{name,startScore,startGeneration:room.startGeneration||''});
+    current.forEach(({id,name})=>{
+      transaction.update(doc(playersRef(code),id),{name});
     });
     if(newName){
       const now=Date.now();
@@ -1069,7 +1203,7 @@ async function savePlayers(){
     transaction.update(ref,{...(owner?{ownerName:owner.name}:{}),...roomActivity()});
   });
   if(state.room===active){
-    draft.players={}; draft.newName=''; draft.newStart='0';
+    draft.players={}; draft.newName=''; draft.newStart='';
     toast('玩家已儲存');
   }
 }
@@ -1100,37 +1234,61 @@ async function transferOwner(id){
   if(!isOwner()) return toast('只有房主可以轉移');
   const active=state.room;
   const player=active.players.find(p=>p.id===id);
-  if(!player?.playerDeviceId || player.playerDeviceId===deviceId) return toast('請等這位玩家用自己的裝置加入');
+  if(!player || id===active.ownerPlayerId) return toast('請選擇其他玩家');
   if(!confirm('確定將房主轉移給「'+player.name+'」？')) return;
   const ref=roomRef(active.code);
-  const updated=await runTransaction(db,async transaction=>{
+  const previousId=await runTransaction(db,async transaction=>{
+    const [roomSnap,target]=await Promise.all([
+      transaction.get(ref),transaction.get(doc(playersRef(active.code),id))
+    ]);
+    const current=roomSnap.data();
+    if(current?.ownerDeviceId!==deviceId || !roomIsActive(current)) throw new Error('只有目前的房主可以轉移');
+    const next=target.data();
+    if(!next || id===current.ownerPlayerId) throw new Error('玩家狀態已變更，請重新選擇');
+    transaction.update(ref,{ownerTransfer:{playerId:id},...roomActivity()});
+    return current.ownerPlayerId;
+  });
+  if(previousId) localStorage.setItem(niuSeatKey(active.code),previousId);
+  if(state.room===active) toast('已送出房主邀請，等待玩家接任');
+}
+
+async function acceptOwner(){
+  const active=state.room;
+  if(!active || isOwner()) return;
+  const id=roomPlayerId(active);
+  if(!id || id!==active.ownerTransfer?.playerId) return toast('房主邀請已變更');
+  const ref=roomRef(active.code);
+  await runTransaction(db,async transaction=>{
     const [roomSnap,target]=await Promise.all([
       transaction.get(ref),transaction.get(doc(playersRef(active.code),id))
     ]);
     const room=roomSnap.data();
-    if(room?.ownerDeviceId!==deviceId || !roomIsActive(room)) throw new Error('只有目前的房主可以轉移');
-    const next=target.data();
-    if(!next || next.playerDeviceId!==player.playerDeviceId || id===room.ownerPlayerId){
-      throw new Error('玩家狀態已變更，請重新選擇');
+    const player=target.data();
+    if(room?.ownerDeviceId===deviceId && room.ownerPlayerId===id && roomIsActive(room)) return;
+    if(!room || !roomIsActive(room) || room.ownerTransfer?.playerId!==id || !player){
+      throw new Error('房主邀請已失效');
     }
-    const ownership={ownerDeviceId:next.playerDeviceId,ownerPlayerId:id,ownerName:next.name};
-    if(room.ownerPlayerId){
-      const previous=await transaction.get(doc(playersRef(active.code),room.ownerPlayerId));
-      if(previous.exists() && previous.data().playerDeviceId!==deviceId){
-        transaction.update(previous.ref,{playerDeviceId:deviceId});
-      }
-    }
-    transaction.update(ref,{...ownership,...roomActivity()});
-    return room.ownerPlayerId;
+    if(player.playerDeviceId && player.playerDeviceId!==deviceId) throw new Error('請以原暱稱重新加入房間後接任');
+    if(!player.playerDeviceId) transaction.update(target.ref,{playerDeviceId:deviceId});
+    transaction.update(ref,{
+      ownerDeviceId:deviceId,ownerPlayerId:id,ownerName:player.name,
+      ownerTransfer:null,...roomActivity()
+    });
   });
-  if(updated) localStorage.setItem(niuSeatKey(active.code),updated);
-  if(state.room===active){
-    state.modal=null;
-    state.manageDraft=null;
-    toast('房主已轉移');
-  }
+  if(state.room===active) toast('已接任房主');
 }
 
+async function cancelOwnerTransfer(){
+  const active=state.room;
+  if(!active || !isOwner()) return;
+  const ref=roomRef(active.code);
+  await runTransaction(db,async transaction=>{
+    const room=(await transaction.get(ref)).data();
+    if(room?.ownerDeviceId!==deviceId || !roomIsActive(room)) throw new Error('只有目前的房主可以取消');
+    transaction.update(ref,{ownerTransfer:null,...roomActivity()});
+  });
+  if(state.room===active) toast('已取消轉移');
+}
 async function toggleAutoBalance(){
   if(!isOwner()) return toast('只有房主可以切換自動計算');
   const ref=roomRef(state.room.code);
@@ -1154,7 +1312,7 @@ async function removePlayer(id){
     if(room?.ownerDeviceId!==deviceId || !roomIsActive(room)) throw new Error('只有目前的房主可以移除玩家');
     if(id===room.ownerPlayerId) throw new Error('房主玩家不可直接移除');
     transaction.delete(doc(playersRef(active.code),id));
-    transaction.update(ref,roomActivity());
+    transaction.update(ref,{...roomActivity(),...(room.ownerTransfer?.playerId===id?{ownerTransfer:null}:{})});
   });
   if(state.room===active) toast('已移除玩家');
 }
