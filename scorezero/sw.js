@@ -1,5 +1,5 @@
-const CACHE_NAME = 'scorezero-beta15';
-const FILES = ['./','./index.html','./style.css?v=beta15','./app.js?v=beta15','./niuniu.js?v=beta15','./manifest.json?v=beta15','./icon.png','./icon.png?v=beta15','./tribute.webp?v=2','./poker-portrait.webp'];
+const CACHE_NAME = 'scorezero-beta16';
+const FILES = ['./','./index.html','./style.css?v=beta16','./app.js?v=beta16','./niuniu.js?v=beta16','./manifest.json?v=beta16','./icon.png','./icon.png?v=beta16','./tribute.webp?v=2','./poker-portrait.webp'];
 self.addEventListener('install', e => {
   self.skipWaiting();
   e.waitUntil(caches.open(CACHE_NAME).then(c => c.addAll(FILES)));

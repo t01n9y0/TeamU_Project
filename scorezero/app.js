@@ -1,7 +1,7 @@
 import { initializeApp } from 'https://www.gstatic.com/firebasejs/12.0.0/firebase-app.js';
-import { getFirestore, doc, getDoc, getDocs, updateDoc, deleteDoc, collection, onSnapshot, serverTimestamp, query, orderBy, writeBatch, runTransaction } from 'https://www.gstatic.com/firebasejs/12.0.0/firebase-firestore.js';
+import { getFirestore, doc, getDoc, getDocFromServer, getDocs, getDocsFromServer, collection, onSnapshot, serverTimestamp, query, orderBy, writeBatch, runTransaction } from 'https://www.gstatic.com/firebasejs/12.0.0/firebase-firestore.js';
 
-import { newGame, playGame, gameView } from './niuniu.js?v=beta15';
+import { newGame, playGame, gameView } from './niuniu.js?v=beta16';
 
 const firebaseConfig = {
   apiKey: "AIzaSyBy1ViD4JUwfYCttJPB6iLvGNk3JOh5pwc",
@@ -15,14 +15,16 @@ const firebaseConfig = {
 
 const app = initializeApp(firebaseConfig);
 const db = getFirestore(app);
-const VERSION = 'ScoreZero beta15';
-const ROOM_VERSIONS = [VERSION, 'ScoreZero beta14', 'ScoreZero beta13', 'ScoreZero beta12'];
+const VERSION = 'ScoreZero beta16';
+const ROOM_VERSIONS = [VERSION, 'ScoreZero beta15', 'ScoreZero beta14', 'ScoreZero beta13', 'ScoreZero beta12'];
 const DEVICE_KEY = 'scorezero_device_id_beta12';
 const LAST_ROOM_KEY = 'scorezero_last_room_beta12';
 const LAST_NICKNAME_KEY = 'scorezero_last_nickname';
 const LAST_PLAYER_NAMES_KEY = 'scorezero_last_player_names';
 const DEFAULT_PLAYER_COUNT = 3;
 const ROOM_LIFETIME = 24 * 60 * 60 * 1000;
+const DUPLICATE_SCORE_MS = 5000;
+const NETWORK_TIMEOUT_MS = 8000;
 const $ = s => document.querySelector(s);
 const $$ = s => [...document.querySelectorAll(s)];
 const uid = () => Math.random().toString(36).slice(2, 10);
@@ -34,7 +36,7 @@ window.addEventListener('beforeinstallprompt', (event) => {
   installPromptEvent = event;
 });
 
-let unsub = [];
+let roomSync;
 let state = {
   screen:'home', modal:null, room:null, toast:'', toastType:'', loading:'', bootReady:false,
   createCount:DEFAULT_PLAYER_COUNT, createRoomName:'', createNames:[], createStart:'0', createZero:true,
@@ -42,6 +44,7 @@ let state = {
   selectedRoomCode:'', selectedPlayers:null, selectedPlayersError:false,
   joinName:localStorage.getItem(LAST_NICKNAME_KEY)||'',
   quickDraft:{}, quickTouched:{}, pendingRecord:null, recordEdit:null, scoreAnimation:null,
+  manageDraft:null, changelogOpen:false, refreshing:false, scoreSending:false,
   light:false, awake:false, wakeLock:null, busy:false
 };
 const HUMOR_ROOM_NAMES = ['讓子彈飛一會','報告班長能贏','方丈為人小心眼','我是跟著鄉民進來看熱鬧的','我全都要俱樂部','威龍闖天關廳','五百萬才胡牌局','周星馳電影同好會','看好了世界我們只賭這把','一言不合就開賭','懂的都懂交易所','哭啊這樣也能贏','高手在民間廳','我就爛俱樂部','五樓你怎麼看廳','麥當勞歡樂送點','神功護體不怕輸','賭神高進VIP','看我把你阿嬤賣掉','你終究是要輸的','阿姨我不想努力了','看戲不嫌事大廳','教練我想打牌','真香定律體驗館','國家級邊緣人聚會','發大財研究所','歸剛欸吵架所','我就問你怎麼輸','可憐哪沒牌胡','大人的世界好複雜','男同俱樂部','德撲無限梭哈王','悠閒德州邊緣人','屁↗眼↘派↗對↘','屁↗眼↘派↗對↘','屁↗眼↘派↗對↘','屁↗眼↘派↗對↘','屁↗眼↘派↗對↘','屁↗眼↘派↗對↘','屁↗眼↘派↗對↘','屁↗眼↘派↗對↘'];
@@ -54,6 +57,8 @@ function roomActivity(){ const now=Date.now(); return {lastActiveAtMs:now, expir
 function roomRef(code){ return doc(db,'rooms',code); }
 function playersRef(code){ return collection(db,'rooms',code,'players'); }
 function recordsRef(code){ return collection(db,'rooms',code,'records'); }
+function playerQuery(code){ return query(playersRef(code),orderBy('order','asc')); }
+function recordQuery(code){ return query(recordsRef(code),orderBy('createdAtMs','asc')); }
 function playerKey(code,name){ return `scorezero_player_${code}_${String(name||'').trim()}`; }
 function isOwner(){ return state.room?.ownerDeviceId === deviceId; }
 function autoBalanceOn(){ return state.room?.autoBalance !== false; }
@@ -64,7 +69,7 @@ function toast(t,type=''){
   state.toast=t; state.toastType=type; render();
   toastTimer=setTimeout(()=>{state.toast=''; state.toastType=''; render();},type?1400:2200);
 }
-function clearSubs(){ unsub.forEach(u=>u&&u()); unsub=[]; }
+function clearSubs(){ roomSync?.sources.forEach(source=>source.unsubscribe?.()); roomSync=null; }
 function sortPlayers(players){ return [...players].sort((a,b)=>(a.order||0)-(b.order||0)); }
 function calcScores(room){
   const byId = Object.fromEntries(room.rawPlayers.map(p=>{
@@ -84,19 +89,25 @@ async function setAwake(on){
 }
 
 document.addEventListener('visibilitychange', async () => {
-  if(document.visibilityState === 'visible' && state.awake){
+  if(document.visibilityState !== 'visible') return;
+  void refreshRoom();
+  if(state.awake){
     try{ if('wakeLock' in navigator) state.wakeLock = await navigator.wakeLock.request('screen'); }catch(e){}
   }
 });
+window.addEventListener('online',()=>{ void refreshRoom(); });
 
-function quickValues(){
-  return (state.room?.quickValues || DEFAULT_QUICK_VALUES).filter(Number.isFinite).map(Math.abs).slice(0,5);
+function withNetworkTimeout(promise,message){
+  let timer;
+  const timeout=new Promise((_,reject)=>{ timer=setTimeout(()=>reject(new Error(message)),NETWORK_TIMEOUT_MS); });
+  return Promise.race([promise,timeout]).finally(()=>clearTimeout(timer));
 }
+
+function sortQuickValues(values){ return values.filter(Number.isFinite).map(Math.abs).sort((a,b)=>b-a).slice(0,5); }
+function quickValues(){ return sortQuickValues(state.room?.quickValues ?? DEFAULT_QUICK_VALUES); }
 function quickSettingInputs(){
-  const vals = quickValues();
-  const filled = [...vals];
-  while(filled.length<5) filled.push('');
-  return filled.map((v,i)=>`<input class="quickSet" type="number" min="0" inputmode="numeric" aria-label="快捷 ${i+1}" placeholder="快捷 ${i+1}" value="${v}">`).join('');
+  const values=state.manageDraft?.quick;
+  return Array.from({length:5},(_,i)=>`<input id="quick-set-${i}" data-quick-setting="${i}" type="number" min="0" step="any" inputmode="decimal" aria-label="快捷 ${i+1}" placeholder="快捷 ${i+1}" value="${esc(values?.[i]??'')}">`).join('');
 }
 
 async function saveNewRoom(room, players){
@@ -115,68 +126,132 @@ async function saveNewRoom(room, players){
   throw new Error('房號產生失敗，請再試一次');
 }
 
-async function subscribeRoom(code, initialData={}, initialPlayers=[]){
+function subscribeRoom(code, initialData={}, initialPlayers=[]){
   clearSubs();
-  const base = { ...initialData, code, players:[], rawPlayers:initialPlayers, records:[], allRecords:[] };
-  calcScores(base);
-  state.room=base;
-  state.pendingRecord=null;
-  state.scoreAnimation=null;
-  unsub.push(onSnapshot(roomRef(code), {includeMetadataChanges:true}, snap => {
-    if(state.room?.code!==code) return;
-    const data=snap.data();
-    const expired=data?.expiresAtMs && Date.now()>Number(data.expiresAtMs);
-    // A new room can be missing from the cache until Firestore sends the server snapshot.
-    if(snap.metadata.fromCache && (initialPlayers.length || !data || data.closed || expired)) return;
-    if(!data){ leaveRoom(); toast('房間不存在'); return; }
-    if(data.closed){ leaveRoom(); toast('房間已關閉'); return; }
-    if(expired){ closeExpiredRoom(code); return; }
-    const wasAuto=autoBalanceOn();
-    const wasGeneration=state.room.scoreGeneration||'';
-    Object.assign(state.room, data, {code,players:state.room.rawPlayers});
-    calcScores(state.room);
-    if(wasGeneration!==(data.scoreGeneration||'')){
-      state.quickDraft={}; state.quickTouched={}; state.pendingRecord=null; state.recordEdit=null;
-      if(['confirmScore','editRecord'].includes(state.modal)) state.modal=null;
-    } else if(wasAuto!==autoBalanceOn()) autoFillQuick();
-    render();
-  }, error => {
-    if(state.room?.code!==code) return;
-    console.error(error);
+  const room={...initialData,code,players:[],rawPlayers:initialPlayers,records:[],allRecords:[]};
+  calcScores(room);
+  Object.assign(state,{room,pendingRecord:null,scoreAnimation:null,scoreSending:false,refreshing:false,manageDraft:null});
+  const sync={
+    room, committed:new Map(),
+    sources:[
+      {ref:roomRef(code),read:getDocFromServer,apply:applyRoomSnapshot},
+      {ref:playerQuery(code),read:getDocsFromServer,apply:applyPlayerSnapshot},
+      {ref:recordQuery(code),read:getDocsFromServer,apply:applyRecordSnapshot}
+    ].map(source=>({...source,revision:0,server:false}))
+  };
+  roomSync=sync;
+  watchRoom(sync);
+  localStorage.setItem(LAST_ROOM_KEY,code);
+}
+
+function watchRoom(sync){
+  for(const source of sync.sources){
+    if(source.unsubscribe) continue;
+    source.unsubscribe=onSnapshot(source.ref,{includeMetadataChanges:true},snapshot=>{
+      if(roomSync!==sync) return;
+      const cached=snapshot.metadata.fromCache;
+      if(cached && (source.server || (source===sync.sources[0] && sync.room.version))) return;
+      if(!cached){ source.server=true; source.revision++; }
+      const message=source.apply(sync,snapshot);
+      if(message) toast(message,message==='已提交'?'scoreSaved':'');
+      else render();
+    },error=>{
+      if(roomSync!==sync) return;
+      source.unsubscribe=null;
+      console.warn('房間即時同步中斷',error);
+      toast('即時同步中斷，請按「重新整理」');
+    });
+  }
+}
+
+function applyRoomSnapshot(sync,snapshot){
+  const data=snapshot.data();
+  if(!data || !roomIsActive(data)){
+    if(snapshot.metadata.fromCache) return;
     leaveRoom();
-    toast('無法讀取房間，請再試一次');
-  }));
-  unsub.push(onSnapshot(query(playersRef(code), orderBy('order','asc')), {includeMetadataChanges:true}, snap => {
-    if(state.room?.code!==code) return;
-    if(snap.metadata.fromCache && initialPlayers.length && !snap.size) return;
-    state.room.rawPlayers=snap.docs.map(d=>({id:d.id,...d.data()}));
-    state.room.players=state.room.rawPlayers;
-    calcScores(state.room); render();
-  }));
-  unsub.push(onSnapshot(query(recordsRef(code), orderBy('createdAtMs','asc')), snap => {
-    if(state.room?.code!==code) return;
-    const previousScores=new Map(state.room.players.map(p=>[p.id,p.score]));
-    const previousSum=total();
-    const previousRecords=new Set(state.room.records.map(r=>r.id));
-    state.room.allRecords=snap.docs.map(d=>({id:d.id,...d.data()}));
-    calcScores(state.room);
-    if(state.room.recordsReady && state.room.records.some(r=>!previousRecords.has(r.id))){
-      const from=new Map(state.room.players.filter(p=>previousScores.has(p.id) && previousScores.get(p.id)!==p.score)
-        .map(p=>[p.id,{start:previousScores.get(p.id),end:p.score}]));
-      if(previousSum!==total()) from.set('sum',{start:previousSum,end:total()});
-      if(from.size) state.scoreAnimation={from,started:performance.now()};
-    }
-    state.room.recordsReady=true;
-    render();
-  }));
-  localStorage.setItem(LAST_ROOM_KEY, code);
+    return !data?'房間不存在或已關閉':data.closed?'房間已關閉':'房間已閒置超過 24 小時';
+  }
+  const wasAuto=autoBalanceOn();
+  const generation=sync.room.scoreGeneration||'';
+  Object.assign(sync.room,data);
+  if(generation!==(data.scoreGeneration||'')){
+    sync.committed.clear();
+    state.quickDraft={}; state.quickTouched={}; state.pendingRecord=null; state.recordEdit=null;
+    state.scoreSending=false;
+    if(['confirmScore','editRecord'].includes(state.modal)) state.modal=null;
+  }else if(wasAuto!==autoBalanceOn()) autoFillQuick();
+  calcScores(sync.room);
+}
+
+function applyPlayerSnapshot(sync,snapshot){
+  if(snapshot.metadata.fromCache && sync.room.rawPlayers.length && !snapshot.size) return;
+  sync.room.rawPlayers=snapshot.docs.map(d=>({id:d.id,...d.data()}));
+  calcScores(sync.room);
+  autoFillQuick();
+}
+
+function updateRoomRecords(sync,records){
+  const {room}=sync;
+  const previousScores=new Map(room.players.map(p=>[p.id,p.score]));
+  const previousSum=total();
+  const previousIds=new Set(room.records.map(r=>r.id));
+  room.allRecords=records.sort((a,b)=>a.createdAtMs-b.createdAtMs||a.id.localeCompare(b.id));
+  calcScores(room);
+  if(room.recordsReady && room.records.some(r=>!previousIds.has(r.id))){
+    const from=new Map(room.players.filter(p=>previousScores.has(p.id) && previousScores.get(p.id)!==p.score)
+      .map(p=>[p.id,{start:previousScores.get(p.id),end:p.score}]));
+    if(previousSum!==total()) from.set('sum',{start:previousSum,end:total()});
+    if(from.size) state.scoreAnimation={from,started:performance.now()};
+  }
+  room.recordsReady=true;
+}
+
+function applyRecordSnapshot(sync,snapshot){
+  const records=snapshot.docs.map(d=>({id:d.id,...d.data()}));
+  const ids=new Set(records.map(r=>r.id));
+  if(!snapshot.metadata.fromCache && !snapshot.metadata.hasPendingWrites){
+    for(const id of ids) sync.committed.delete(id);
+  }
+  updateRoomRecords(sync,records.concat([...sync.committed.values()].filter(r=>!ids.has(r.id))));
+  if(!snapshot.metadata.fromCache && !snapshot.metadata.hasPendingWrites && ids.has(state.pendingRecord?.id)){
+    finishScore(state.pendingRecord);
+  }
+}
+
+async function refreshRoom(manual=false){
+  const sync=roomSync;
+  if(!sync || state.refreshing) return;
+  state.refreshing=true;
+  if(manual) render();
+  watchRoom(sync);
+  const revisions=sync.sources.map(source=>source.revision);
+  const results=await Promise.allSettled(sync.sources.map(source=>
+    withNetworkTimeout(source.read(source.ref),'讀取逾時')
+  ));
+  if(roomSync!==sync) return;
+  state.refreshing=false;
+  let message;
+  for(const [i,result] of results.entries()){
+    const source=sync.sources[i];
+    if(result.status!=='fulfilled' || revisions[i]!==source.revision) continue;
+    source.server=true;
+    message=source.apply(sync,result.value)||message;
+    if(roomSync!==sync) break;
+  }
+  if(message) toast(message);
+  else if(manual) toast(results.every(result=>result.status==='fulfilled')?'已更新房間與分數':'部分資料未能更新，請確認連線後再試');
+  else render();
 }
 
 function leaveRoom(){
   clearSubs();
   crownCount=0; clearTimeout(crownTimer);
-  Object.assign(state,{screen:'home',room:null,modal:null,pendingRecord:null,recordEdit:null,scoreAnimation:null});
+  Object.assign(state,{
+    screen:'home',room:null,modal:null,pendingRecord:null,recordEdit:null,scoreAnimation:null,
+    manageDraft:null,refreshing:false,scoreSending:false,changelogOpen:false
+  });
 }
+
 
 function render(){
   if(!state.bootReady){ return; }
@@ -189,7 +264,7 @@ function render(){
   const niuScroll=keepOverlay?oldOverlay.scrollTop:0;
   const wrap=game?' inert':'';
   document.body.classList.toggle('light',state.light);
-  $('#app').innerHTML = `<div class="wrap"${wrap}>${views[state.screen]()}</div>${state.toast?`<div class="toast ${state.toastType||''}" role="status">${esc(state.toast)}</div>`:''}${!game&&state.modal?modals[state.modal]():''}${game?gameView(game,niuPlayerId(state.room),isOwner(),esc,fmt):''}${state.loading?loadingView(state.loading):''}`;
+  $('#app').innerHTML = `<div class="wrap"${wrap}>${views[state.screen]()}</div>${state.toast?`<div class="toast ${state.toastType||''}" role="status">${esc(state.toast)}</div>`:''}${!game&&state.modal?modals[state.modal]():''}${game?gameView(game,roomPlayerId(state.room),isOwner(),esc,fmt):''}${state.loading?loadingView(state.loading):''}`;
   const modal=$('.modal');
   if(modal) modal.dataset.modal=state.modal;
   bind();
@@ -259,14 +334,22 @@ function bindEntranceArtwork(){
   };
 }
 
+const RELEASES = [
+  ['beta16','改善送分與分數同步，新增房內重新整理。5 秒內防止重複送出相同分數。全房玩家可調整快速鍵，儲存後自動排序。房主可在玩家管理中轉移權限。'],
+  ['beta15','妞妞顯示最大牌與比牌結果，無妞改稱無點。'],
+  ['beta14','新增多人同步的妞妞玩法。'],
+  ['beta13','改善加入房間，記住玩家暱稱，加入計分預覽與分數動畫。'],
+  ['beta12','新增快速計分、自動補差額、螢幕常亮與歷史紀錄編輯。']
+];
+
 const views = {
-  home(){ const last=localStorage.getItem(LAST_ROOM_KEY)||''; return `<div class="hero"><div class="brand">ScoreZero 撲克記分板</div><div class="version">本次版本: ${VERSION}</div></div><div class="homeButtons"><button data-act="createSetup">建立房間</button><button class="secondary" data-act="joinSetup">加入房間</button>${last?`<button class="secondary wide" data-act="returnRoom">返回房間 ${esc(last)}</button>`:''}<button class="secondary wide" data-act="installApp">📲 加入手機主畫面</button></div>${entranceArtworkView()}`; },
+  home(){ const last=localStorage.getItem(LAST_ROOM_KEY)||''; return `<div class="hero"><div class="brand">ScoreZero 撲克記分板</div><div class="version">本次版本 ${VERSION}</div></div><div class="homeButtons"><button data-act="createSetup">建立房間</button><button class="secondary" data-act="joinSetup">加入房間</button>${last?`<button class="secondary wide" data-act="returnRoom">返回房間 ${esc(last)}</button>`:''}<button class="secondary wide" data-act="installApp">📲 加入手機主畫面</button></div><details id="changelog" class="card changelog" ${state.changelogOpen?'open':''}><summary>更新日誌</summary><ol>${RELEASES.map(([version,notes])=>`<li><strong>${version}</strong><p>${notes}</p></li>`).join('')}</ol></details>${entranceArtworkView()}`; },
   room(){
     const r = state.room;
     if(!r) return `<div class="hero"><div class="brand">載入中...</div></div>`;
     const sum = total();
     const ownerBadge = isOwner()?'<button class="pill crownTrigger" data-niu-action="crown" aria-label="房主皇冠">👑 房主</button>':'<span class="pill">玩家</span>';
-    return `<div class="topbar"><div><button class="roomTitleBtn" ${isOwner()?'data-act="editRoomName" title="點擊修改房名"':''}>${esc(r.name||'記分房')}${isOwner()?' <span>✏️</span>':''}</button><div class="sub">房號 ${r.code}　${ownerBadge}</div></div><button class="secondary small" data-act="home">返回大廳</button></div>
+    return `<div class="topbar"><div><button class="roomTitleBtn" ${isOwner()?'data-act="editRoomName" title="點擊修改房名"':''}>${esc(r.name||'記分房')}${isOwner()?' <span>✏️</span>':''}</button><div class="sub">房號 ${r.code}　${ownerBadge}</div></div><div class="topbarActions"><button class="secondary small" data-act="refreshRoom" ${state.refreshing?'disabled':''}>${state.refreshing?'更新中…':'重新整理'}</button><button class="secondary small" data-act="home">返回大廳</button></div></div>
     <div class="card scoreCard"><div class="scoreHead"><div class="scoreTitleLine"><h3>目前分數</h3><div class="scoreSumMini ${sum===0?'sumGood':'sumBad'}">總和 <span data-score-value="sum">${fmt(sum)}</span></div></div><span class="pill">${r.players.length} 位玩家</span></div>${[...r.players].sort((a,b)=>b.score-a.score).map(p=>`<div class="player"><div class="pname">${esc(p.name)}<div class="sub">起始 ${p.startScore||0}</div></div><div class="pscore ${scoreClass(p.score)}" data-score-value="${esc(p.id)}">${fmt(p.score)}</div></div>`).join('')}</div>
     <div class="card"><div class="quickHead"><h3>快速計分</h3>${isOwner()?`<button class="secondary small" data-act="toggleAutoBalance" aria-pressed="${autoBalanceOn()}">自動計算：${autoBalanceOn()?'開啟':'關閉'}</button>`:''}</div><div class="quickRows">${r.players.map(p=>quickRow(p)).join('')}</div><button style="width:100%" data-act="submitQuick">提交</button><button style="width:100%;margin-top:8px" class="secondary" data-act="clearQuick">清空快速計分</button></div>
     <div class="card bottomActions"><button class="secondary" data-act="openPlayers">玩家</button><button class="secondary" data-act="openHistory">紀錄</button><button class="secondary" data-act="toggleAwake">${state.awake?'關閉常亮':'螢幕常亮'}</button><button class="secondary" data-act="toggleLight">${state.light?'關燈':'開燈'}</button>${isOwner()?'<button class="danger" data-act="clearRoomRecords">清除本局</button><button class="danger" data-act="closeRoom">關閉房間</button>':''}</div>`;
@@ -277,8 +360,8 @@ function quickRow(p){
   const v=state.quickDraft[p.id] ?? '';
   const auto=autoBalanceOn() && !state.quickTouched[p.id] && v!=='';
   const vals = quickValues();
-  const row=(sign, kind)=>`<div class="qButtonRow" style="--quick-columns:${vals.length}">${vals.map(n=>`<button class="qbtn ${kind}" data-qadd="${sign}${n}" data-pid="${esc(p.id)}">${sign}${n}</button>`).join('')}</div>`;
-  return `<div class="quickRow"><div class="qName">${esc(p.name)} <span class="pill" data-qauto="${esc(p.id)}" ${auto?'':'hidden'}>自動</span></div><input id="quick-${esc(p.id)}" class="qInput" data-qplayer="${esc(p.id)}" aria-label="${esc(p.name)} 快速計分" type="text" inputmode="decimal" value="${esc(v)}" placeholder="分數">${vals.length?`<div class="qBtns">${row('+','plus')}${row('-','minus')}</div>`:''}</div>`;
+  const row=(sign,kind)=>`<div class="qButtonRow" style="--quick-columns:${vals.length}">${vals.map(n=>{ const value=n*sign; return `<button class="qbtn ${kind}" data-qadd="${value}" data-pid="${esc(p.id)}">${value}</button>`; }).join('')}</div>`;
+  return `<div class="quickRow"><div class="qName">${esc(p.name)} <span class="pill" data-qauto="${esc(p.id)}" ${auto?'':'hidden'}>自動</span></div><input id="quick-${esc(p.id)}" class="qInput" data-qplayer="${esc(p.id)}" aria-label="${esc(p.name)} 快速計分" type="text" inputmode="decimal" value="${esc(v)}" placeholder="分數">${vals.length?`<div class="qBtns">${row(1,'plus')}${row(-1,'minus')}</div>`:''}</div>`;
 }
 
 const modals = {
@@ -286,7 +369,30 @@ const modals = {
   create(){ return `<div class="modal"><div class="sheet"><h2>建立房間</h2><div class="field"><label for="roomName">房間名稱</label><input id="roomName" value="${esc(state.createRoomName)}"></div><div class="field"><label>玩家數量</label><div class="counter"><button class="secondary" data-act="decCount" aria-label="減少玩家">－</button><strong>${state.createCount}</strong><button class="secondary" data-act="incCount" aria-label="增加玩家">＋</button></div></div><div class="nameInputs">${createNameInputs()}</div><div class="field"><label for="start">起始點數</label><input id="start" type="number" value="${esc(state.createStart)}" inputmode="numeric"></div><label class="check"><input id="zero" type="checkbox" ${state.createZero?'checked':''}> 開啟總和歸零檢查</label><div class="grid"><button data-act="createRoom">建立</button><button class="secondary" data-act="closeModal">取消</button></div></div></div>`; },
   join(){ return `<div class="modal"><div class="sheet joinSheet"><h2>加入房間</h2><div class="field"><label for="joinName">你的暱稱</label><input id="joinName" placeholder="先輸入暱稱" value="${esc(state.joinName)}"></div><div id="joinLobby">${joinLobbyHtml()}</div><div class="grid"><button data-act="loadRooms" ${state.lobbyLoading?'disabled':''}>查詢目前房間</button><button class="secondary" data-act="closeModal">取消</button></div></div></div>`; },
   add(){ const r=state.room; return `<div class="modal"><div class="sheet"><h2>新增紀錄</h2>${r.players.map(p=>`<div class="field"><label>${esc(p.name)}</label><input data-player="${p.id}" type="text" inputmode="decimal" value="0"></div>`).join('')}<div class="field"><label>備註</label><input id="note" placeholder="可不填"></div><div class="grid"><button data-act="submitRecord">送出</button><button class="secondary" data-act="closeModal">取消</button></div></div></div>`; },
-  players(){ const r=state.room; return `<div class="modal"><div class="sheet"><h2>玩家管理</h2>${!isOwner()?'<p class="muted">只有房主可以修改玩家。</p>':'<p class="muted">房主可修改名稱、起始分數或移除玩家。</p>'}${r.players.map(p=>`<div class="playerEdit removeGrid"><input data-name="${p.id}" value="${esc(p.name)}" ${!isOwner()?'disabled':''}><input data-start="${p.id}" type="number" inputmode="numeric" value="${p.startScore||0}" ${!isOwner()?'disabled':''}>${isOwner()?`<button class="danger small" data-remplayer="${p.id}">移除</button>`:''}</div>`).join('')}<div class="divider"></div>${isOwner()?`<h3>快速鍵設定</h3><p class="muted">最多 5 個，可填 0；留白的欄位會略過。</p><div class="quickSettingGrid">${quickSettingInputs()}</div><div class="divider"></div><div class="playerEdit"><input id="newPlayer" placeholder="新增玩家暱稱"><input id="newStart" type="number" inputmode="numeric" value="0"></div><div class="grid"><button data-act="savePlayers">儲存</button><button class="secondary" data-act="closeModal">關閉</button></div>`:`<button class="secondary" style="width:100%" data-act="closeModal">關閉</button>`}</div></div>`; },
+  players(){
+    const {room,manageDraft:draft}=state;
+    const owner=isOwner();
+    const playerRows=room.players.map(p=>{
+      const values=draft.players[p.id];
+      const id=esc(p.id);
+      const ownSeat=p.id===room.ownerPlayerId;
+      const canTransfer=Boolean(p.playerDeviceId && p.playerDeviceId!==deviceId);
+      return `<div class="managedPlayer">
+        <div class="playerEdit">
+          <input id="name-${id}" data-name="${id}" aria-label="${esc(p.name)} 暱稱" value="${esc(owner?values?.name??p.name:p.name)}" ${owner?'':'disabled'}>
+          <input id="start-${id}" data-start="${id}" aria-label="${esc(p.name)} 起始分數" type="number" step="any" inputmode="decimal" value="${esc(owner?values?.start??p.startScore:p.startScore)}" ${owner?'':'disabled'}>
+        </div>
+        ${ownSeat?'<span class="pill">房主</span>':owner?`<div class="playerActions"><button class="secondary small" data-transfer="${id}" ${canTransfer?'':'disabled'}>轉移房主</button><button class="danger small" data-remplayer="${id}">移除</button></div>`:''}
+      </div>`;
+    }).join('');
+    return `<div class="modal"><div class="sheet"><div class="sheetHead"><h2>玩家管理</h2><button class="secondary closeX" data-act="closeModal" aria-label="關閉">×</button></div>
+      ${owner?'<p class="muted">可將房主轉移給已用自己的裝置加入房間的玩家。</p>':''}
+      ${playerRows}
+      ${owner?`<div class="playerEdit"><input id="newPlayer" placeholder="新增玩家暱稱" value="${esc(draft.newName)}"><input id="newStart" aria-label="新增玩家起始分數" type="number" step="any" inputmode="decimal" value="${esc(draft.newStart)}"></div><button class="manageSave" data-act="savePlayers">儲存玩家</button>`:''}
+      <div class="divider"></div><h3>快速鍵設定</h3><p class="muted">全房共用，最多 5 個，可填 0。儲存後會依數值由大到小排列。</p>
+      <div class="quickSettingGrid">${quickSettingInputs()}</div><button class="manageSave" data-act="saveQuickSettings">儲存快速鍵</button>
+    </div></div>`;
+  },
   history(){ const r=state.room; return `<div class="modal"><div class="sheet"><div class="sheetHead"><h2>歷史紀錄</h2><button class="secondary closeX" data-act="closeModal">×</button></div>${r.records.length?[...r.records].reverse().map((rec,i)=>`<div class="historyItem"><div class="histTop"><span>第 ${r.records.length-i} 筆｜${time(rec.createdAtMs)}</span><div>${isOwner()?`<button class="secondary small" data-editrec="${rec.id}">修改</button><button class="danger small" data-delrec="${rec.id}">刪除</button>`:''}</div></div><div class="changes">${(rec.items||[]).map(it=>`${esc(r.players.find(p=>p.id===it.playerId)?.name||'玩家')} ${fmt(it.points)}`).join('　')}</div>${rec.note?`<div class="sub">${esc(rec.note)}</div>`:''}</div>`).join(''):'<p class="muted">尚無紀錄</p>'}<button class="secondary" style="width:100%" data-act="closeModal">關閉</button></div></div>`; },
   editRecord(){
     const edit=state.recordEdit;
@@ -301,7 +407,7 @@ const modals = {
       const delta=changes.get(p.id)||0;
       return `<div class="confirmScoreRow"><strong>${esc(p.name)}</strong><span>${fmt(p.score)}</span><span class="${scoreClass(delta)}">${fmt(delta)}</span><b>${fmt(p.score+delta)}</b></div>`;
     }).join('');
-    return `<div class="modal confirmScoreModal"><div class="sheet" role="dialog" aria-modal="true" aria-labelledby="confirmScoreTitle"><h2 id="confirmScoreTitle">確認本次計分</h2><div class="confirmScoreRow confirmScoreHead"><span>玩家</span><span>目前分數</span><span>增減</span><span>確認後</span></div>${rows}<div class="grid"><button data-act="confirmScore" ${state.busy?'disabled':''}>確認送出</button><button class="secondary" data-act="closeModal" ${state.busy?'disabled':''}>返回修改</button></div></div></div>`;
+    return `<div class="modal confirmScoreModal"><div class="sheet" role="dialog" aria-modal="true" aria-labelledby="confirmScoreTitle"><h2 id="confirmScoreTitle">確認本次計分</h2><div class="confirmScoreRow confirmScoreHead"><span>玩家</span><span>目前分數</span><span>增減</span><span>確認後</span></div>${rows}<div class="grid"><button data-act="confirmScore" ${state.scoreSending?'disabled':''}>${state.scoreSending?'送出中…':'確認送出'}</button><button class="secondary" data-act="closeModal" ${state.scoreSending?'disabled':''}>返回修改</button></div></div></div>`;
   }
 };
 
@@ -411,6 +517,8 @@ function bindJoinFields(){
 }
 function bind(){
   $$('[data-act]').forEach(b=>b.onclick=()=>act(b.dataset.act));
+  const changelog=$('#changelog');
+  if(changelog) changelog.ontoggle=()=>{ state.changelogOpen=changelog.open; };
   $$('[data-qplayer]').forEach(inp=>{ inp.oninput=()=>{ state.quickTouched[inp.dataset.qplayer]=true; state.quickDraft[inp.dataset.qplayer]=inp.value; autoFillQuick(); syncQuickInputs(); }; });
   $$('[data-qadd]').forEach(b=>{ b.onclick=()=>{
     const id=b.dataset.pid;
@@ -419,7 +527,7 @@ function bind(){
     autoFillQuick();
     syncQuickInputs(id);
   }; });
-  $$('[data-delrec]').forEach(b=>b.onclick=()=>deleteRecord(b.dataset.delrec));
+  $$('[data-delrec]').forEach(b=>b.onclick=()=>act('deleteRecord',b.dataset.delrec));
   $$('[data-editrec]').forEach(b=>b.onclick=()=>openRecordEdit(b.dataset.editrec));
   $$('[data-editplayer]').forEach(input=>input.oninput=()=>{ state.recordEdit.points[input.dataset.editplayer]=input.value; });
   $$('[data-edit-sign]').forEach(button=>button.onclick=()=>{
@@ -430,7 +538,16 @@ function bind(){
     state.recordEdit.points[id]=input.value;
   });
   const editNote=$('#editNote'); if(editNote) editNote.oninput=()=>{ state.recordEdit.note=editNote.value; };
-  $$('[data-remplayer]').forEach(b=>b.onclick=()=>removePlayer(b.dataset.remplayer));
+  $$('[data-remplayer]').forEach(b=>b.onclick=()=>act('removePlayer',b.dataset.remplayer));
+  $$('[data-transfer]').forEach(b=>b.onclick=()=>act('transferOwner',b.dataset.transfer));
+  if(state.modal==='players' && state.manageDraft){
+    const draft=state.manageDraft;
+    $$('[data-name]').forEach(input=>input.oninput=()=>{ (draft.players[input.dataset.name]??={}).name=input.value; });
+    $$('[data-start]').forEach(input=>input.oninput=()=>{ (draft.players[input.dataset.start]??={}).start=input.value; });
+    $$('[data-quick-setting]').forEach(input=>input.oninput=()=>{ draft.quick[Number(input.dataset.quickSetting)]=input.value; });
+    const newName=$('#newPlayer'); if(newName) newName.oninput=()=>{ draft.newName=newName.value; };
+    const newStart=$('#newStart'); if(newStart) newStart.oninput=()=>{ draft.newStart=newStart.value; };
+  }
   const jn=$('#joinName');
   if(jn) jn.oninput=()=>{
     state.joinName=jn.value;
@@ -451,7 +568,7 @@ function bind(){
 let crownCount=0, crownTimer, niuPending=false;
 const niuSeatKey=code=>`scorezero_niuniu_seat_${code}`;
 
-function niuPlayerId(room){
+function roomPlayerId(room){
   if(room.ownerDeviceId===deviceId) return room.ownerPlayerId;
   const nickname=localStorage.getItem(LAST_NICKNAME_KEY);
   const id=localStorage.getItem(niuSeatKey(room.code))||localStorage.getItem(playerKey(room.code,nickname));
@@ -474,7 +591,7 @@ async function niuAction(type,params={}){
   }
   const {code,niuniu:expected}=active;
   const ref=roomRef(code);
-  const actor=niuPlayerId(active);
+  const actor=roomPlayerId(active);
   niuPending=true;
   try{
     await runTransaction(db,async transaction=>{
@@ -505,16 +622,19 @@ async function niuAction(type,params={}){
         scores=Object.fromEntries(totals.players.map(p=>[p.id,p.score]));
       }
       const niuniu=playGame(current,{type,...params},{actor,owner,scores});
+      const activity=roomActivity();
       if(type==='settle'){
         const record=doc(recordsRef(code),`niuniu-${current.session}-${current.round}`);
-        transaction.set(record,{
+        const scoring={
           items:Object.entries(niuniu.settled.deltas).map(([playerId,points])=>({playerId,points})),
           note:`妞妞第 ${current.round} 局｜底注 ${current.settings.base} 點`,
           createdByDeviceId:deviceId,createdAt:serverTimestamp(),createdAtMs:Date.now(),
           scoreGeneration:room.scoreGeneration||''
-        });
+        };
+        transaction.set(record,scoring);
+        activity.lastScore=scoreMarker(record.id,scoring);
       }
-      transaction.update(ref,{niuniu,...roomActivity()});
+      transaction.update(ref,{niuniu,...activity});
     });
   }catch(error){
     console.error(error);
@@ -592,7 +712,8 @@ function openScoreConfirmation(items,note=''){
   if(items.some(i=>!Number.isFinite(i.points))) return toast('請確認分數格式');
   const changes=items.filter(i=>i.points!==0);
   if(!changes.length) return toast('請先輸入分數');
-  state.pendingRecord={items:changes,note,code:state.room.code,generation:state.room.scoreGeneration||''};
+  const {code}=state.room;
+  state.pendingRecord={id:doc(recordsRef(code)).id,items:changes,note,code,generation:state.room.scoreGeneration||''};
   state.modal='confirmScore';
   render();
 }
@@ -605,8 +726,7 @@ function openRecordEdit(id){
   render();
 }
 
-async function act(a){
-  const r=state.room;
+async function act(a,id){
   try{
     if(a==='home'){ leaveRoom(); render(); }
     if(a==='returnRoom') await returnRoom();
@@ -621,13 +741,17 @@ async function act(a){
       Object.assign(state,{modal:'join',joinCodeDirect:'',lobbyRooms:[]});
       await loadLobbyRooms();
     }
-    if(a==='closeModal'){ state.modal=null; state.pendingRecord=null; state.recordEdit=null; render(); }
+    if(a==='closeModal'){ state.modal=null; state.pendingRecord=null; state.recordEdit=null; state.manageDraft=null; render(); }
     if(a==='decCount'){ state.createCount=Math.max(1,Number(state.createCount||1)-1); render(); }
     if(a==='incCount'){ state.createCount=Math.min(20,Number(state.createCount||1)+1); render(); }
     if(a==='toggleLight'){ state.light=!state.light; render(); }
     if(a==='toggleAwake'){ await setAwake(!state.awake); render(); }
     if(a==='clearQuick'){ state.quickDraft={}; state.quickTouched={}; render(); }
-    if(a==='openPlayers'){ state.modal='players'; render(); }
+    if(a==='openPlayers'){
+      state.manageDraft={players:{},quick:quickValues().map(String),newName:'',newStart:'0'};
+      state.modal='players'; render();
+    }
+    if(a==='refreshRoom') await refreshRoom(true);
     if(a==='openHistory'){ state.recordEdit=null; state.modal='history'; render(); }
     if(a==='createRoom') await createRoom();
     if(a==='joinRoom') await joinRoom();
@@ -644,6 +768,10 @@ async function act(a){
     }
     if(a==='editRoomName') await editRoomName();
     if(a==='savePlayers') await savePlayers();
+    if(a==='saveQuickSettings') await saveQuickSettings();
+    if(a==='transferOwner') await transferOwner(id);
+    if(a==='removePlayer') await removePlayer(id);
+    if(a==='deleteRecord') await deleteRecord(id);
     if(a==='saveRecordEdit') await saveRecordEdit();
   }catch(e){ console.error(e); toast('操作失敗：'+(e.message||e)); }
 }
@@ -679,9 +807,23 @@ async function returnRoom(){
     if(data.closed) return toast('房間已關閉');
     if(data.expiresAtMs && Date.now()>Number(data.expiresAtMs)){ await closeExpiredRoom(c); return toast('房間已閒置超過 24 小時'); }
     state.quickDraft={}; state.quickTouched={}; state.screen='room'; state.modal=null;
-    await updateDoc(roomRef(c), roomActivity());
-    await subscribeRoom(c,data);
+    subscribeRoom(c,data);
+    void registerReturningPlayer(c).catch(error=>console.warn('無法登記返回房間的裝置',error));
   } finally { setLoading(''); }
+}
+
+async function registerReturningPlayer(code){
+  const ref=roomRef(code);
+  await runTransaction(db,async transaction=>{
+    const room=(await transaction.get(ref)).data();
+    if(!room || !roomIsActive(room)) return;
+    const id=roomPlayerId({...room,code});
+    if(id){
+      const player=await transaction.get(doc(playersRef(code),id));
+      if(player.exists() && !player.data().playerDeviceId) transaction.update(player.ref,{playerDeviceId:deviceId});
+    }
+    transaction.update(ref,roomActivity());
+  },{maxAttempts:2});
 }
 async function editRoomName(){
   if(!isOwner()) return;
@@ -689,7 +831,12 @@ async function editRoomName(){
   if(name===null) return;
   const v=name.trim();
   if(!v) return toast('房名不可空白');
-  await updateDoc(roomRef(state.room.code), { name:v, lastActiveAtMs:Date.now(), expiresAtMs:Date.now()+24*60*60*1000 });
+  const ref=roomRef(state.room.code);
+  await runTransaction(db,async transaction=>{
+    const room=(await transaction.get(ref)).data();
+    if(room?.ownerDeviceId!==deviceId || !roomIsActive(room)) throw new Error('只有目前的房主可以修改房名');
+    transaction.update(ref,{name:v,...roomActivity()});
+  });
   toast('房名已更新');
 }
 
@@ -712,6 +859,7 @@ async function createRoom(){
     };
     const players=names.map((name,order)=>({
       id:order===0?ownerPlayerId:uid(), name, startScore:start, order,
+      ...(order===0?{playerDeviceId:deviceId}:{}),
       joinedAt:serverTimestamp(), joinedAtMs:createdAtMs+order
     }));
     const created=await saveNewRoom(room,players);
@@ -719,6 +867,7 @@ async function createRoom(){
     localStorage.setItem(LAST_PLAYER_NAMES_KEY,JSON.stringify(names));
     state.joinName=names[0];
     localStorage.setItem(playerKey(created.code,names[0]), ownerPlayerId);
+    localStorage.setItem(niuSeatKey(created.code),ownerPlayerId);
     state.quickDraft={}; state.quickTouched={}; state.screen='room'; state.modal=null;
     await subscribeRoom(created.code,created,players);
   } finally { state.busy=false; setLoading(''); }
@@ -743,15 +892,19 @@ async function joinRoom(){
       if(!roomIsActive(room)) return {error:'房間已閒置超過 24 小時'};
       const ps=await getDocs(playersRef(c));
       const players=ps.docs.map(d=>({...d.data(),id:d.id}));
-      if(isOwnerName(room,players,name)) return {error:'暱稱不能和房主相同。若你是房主，請返回房間。'};
+      if(room.ownerDeviceId!==deviceId && isOwnerName(room,players,name)) return {error:'暱稱不能和房主相同。若你是房主，請返回房間。'};
       const existing=players.find(p=>String(p.name||'').trim()===name);
       if(selected && !existing && typed!==c) return {error:typed?'房號密碼錯誤':'請輸入 4 碼房號'};
       if(!existing){
         const now=Date.now();
         transaction.set(doc(playersRef(c),newPlayerId),{
           name,startScore:Number(room.defaultStart||0),startGeneration:room.startGeneration||'',
-          order:now,joinedAt:serverTimestamp(),joinedAtMs:now
+          order:now,joinedAt:serverTimestamp(),joinedAtMs:now,playerDeviceId:deviceId
         });
+      }else if(!existing.playerDeviceId){
+        const player=await transaction.get(doc(playersRef(c),existing.id));
+        if(!player.exists()) return {error:'玩家名單已變更，請再加入一次'};
+        if(!player.data().playerDeviceId) transaction.update(player.ref,{playerDeviceId:deviceId});
       }
       const activity=roomActivity();
       transaction.update(ref,activity);
@@ -766,40 +919,95 @@ async function joinRoom(){
     await subscribeRoom(c,result.room);
   } finally { state.busy=false; setLoading(''); }
 }
+function scoreKey(items){
+  return JSON.stringify(items.filter(item=>Number(item.points)!==0)
+    .map(item=>[item.playerId,Number(item.points)]).sort(([a],[b])=>a.localeCompare(b)));
+}
+
+function scoreMarker(id,record){
+  return {id,key:scoreKey(record.items),at:record.createdAtMs,generation:record.scoreGeneration||''};
+}
+
+function finishScore(pending){
+  if(state.pendingRecord!==pending) return;
+  Object.assign(state,{quickDraft:{},quickTouched:{},pendingRecord:null,modal:null,scoreSending:false});
+  toast('已提交','scoreSaved');
+  $('.scoreCard')?.scrollIntoView({block:'start'});
+}
+
 async function submitRecord(){
   const pending=state.pendingRecord;
-  if(!pending || state.busy) return;
-  state.busy=true;
+  const sync=roomSync;
+  if(!pending || !sync || state.busy || state.scoreSending) return;
+  if(navigator.onLine===false) return toast('目前離線，已保留分數。恢復連線後可再送出');
+  state.scoreSending=true;
   render();
   try{
     const ref=roomRef(pending.code);
-    const record=doc(recordsRef(pending.code));
-    await runTransaction(db,async transaction=>{
-      const snap=await transaction.get(ref);
-      if(!snap.exists() || !roomIsActive(snap.data())) throw new Error('房間已關閉或逾時');
-      if((snap.data().scoreGeneration||'')!==pending.generation) throw new Error('計分已清空，請重新輸入');
-      const players=await Promise.all(pending.items.map(i=>transaction.get(doc(playersRef(pending.code),i.playerId))));
+    const record=doc(recordsRef(pending.code),pending.id);
+    const key=scoreKey(pending.items);
+    const write=runTransaction(db,async transaction=>{
+      const [snap,existing,...players]=await Promise.all([
+        transaction.get(ref),transaction.get(record),
+        ...pending.items.map(item=>transaction.get(doc(playersRef(pending.code),item.playerId)))
+      ]);
+      const room=snap.data();
+      if(!room || !roomIsActive(room)) throw new Error('房間已關閉或逾時');
+      if((room.scoreGeneration||'')!==pending.generation) throw new Error('計分已清空，請重新輸入');
+      if(existing.exists()) return {id:pending.id,...existing.data()};
       if(players.some(player=>!player.exists())) throw new Error('玩家名單已變更，請重新輸入');
-      transaction.set(record,{
+      const now=Date.now();
+      const local=sync.room.records.at(-1);
+      let last=room.lastScore;
+      if(last?.generation!==pending.generation) last=null;
+      if(local && (!last || local.createdAtMs>last.at)) last=scoreMarker(local.id,local);
+      if(last?.key===key && Math.abs(now-last.at)<DUPLICATE_SCORE_MS){
+        const previous=(await transaction.get(doc(recordsRef(pending.code),last.id))).data();
+        if(previous && (previous.scoreGeneration||'')===pending.generation && scoreKey(previous.items)===key){
+          throw new Error('與上一筆分數相同，請等 5 秒再送出');
+        }
+      }
+      const saved={
         items:pending.items,note:pending.note,createdByDeviceId:deviceId,
-        createdAt:serverTimestamp(),createdAtMs:Date.now(),scoreGeneration:pending.generation
-      });
-      transaction.update(ref,roomActivity());
+        createdAtMs:now,scoreGeneration:pending.generation
+      };
+      transaction.set(record,{...saved,createdAt:serverTimestamp()});
+      transaction.update(ref,{...roomActivity(),lastScore:scoreMarker(pending.id,saved)});
+      return {id:pending.id,...saved};
+    },{maxAttempts:3}).then(saved=>{
+      if(roomSync!==sync || (sync.room.scoreGeneration||'')!==pending.generation) return;
+      if(!sync.room.allRecords.some(r=>r.id===saved.id)){
+        sync.committed.set(saved.id,saved);
+        updateRoomRecords(sync,[...sync.room.allRecords,saved]);
+      }
+      if(state.pendingRecord===pending) finishScore(pending);
+      else render();
     });
-    state.quickDraft={}; state.quickTouched={}; state.pendingRecord=null; state.modal=null;
-    toast('已提交','scoreSaved');
-    $('.scoreCard')?.scrollIntoView({block:'start'});
+    await withNetworkTimeout(write,'尚未收到送出確認，分數已保留。可再按一次「確認送出」');
+  }catch(error){
+    if(roomSync!==sync || state.pendingRecord!==pending) return;
+    if(error.code) console.warn('計分提交失敗',error);
+    toast(error.code?'送出失敗，已保留分數。請確認連線後再試':error.message);
   }finally{
-    state.busy=false;
-    render();
+    if(roomSync===sync && state.pendingRecord===pending){
+      state.scoreSending=false;
+      render();
+    }
   }
 }
-async function undo(){
-  if(!isOwner()) return toast('只有房主可以撤銷');
-  const last=[...(state.room.records||[])].pop(); if(!last) return toast('沒有可撤銷紀錄');
-  await deleteDoc(doc(db,'rooms',state.room.code,'records',last.id)); await updateDoc(roomRef(state.room.code), { lastActiveAtMs:Date.now(), expiresAtMs:Date.now()+24*60*60*1000 }); toast('已撤銷上一筆');
+
+async function deleteRecord(id){
+  const active=state.room;
+  if(!isOwner()) return toast('只有房主可以刪除');
+  await runTransaction(db,async transaction=>{
+    const ref=roomRef(active.code);
+    const room=(await transaction.get(ref)).data();
+    if(room?.ownerDeviceId!==deviceId || !roomIsActive(room)) throw new Error('只有目前的房主可以刪除');
+    transaction.delete(doc(recordsRef(active.code),id));
+    transaction.update(ref,{...roomActivity(),...(room.lastScore?.id===id?{lastScore:null}:{})});
+  });
+  if(state.room===active){ state.modal='history'; toast('已刪除'); }
 }
-async function deleteRecord(id){ if(!isOwner()) return toast('只有房主可以刪除'); await deleteDoc(doc(db,'rooms',state.room.code,'records',id)); await updateDoc(roomRef(state.room.code), { lastActiveAtMs:Date.now(), expiresAtMs:Date.now()+24*60*60*1000 }); state.modal='history'; toast('已刪除'); }
 async function saveRecordEdit(){
   if(!isOwner()) return toast('只有房主可以修改');
   const edit=state.recordEdit;
@@ -811,35 +1019,38 @@ async function saveRecordEdit(){
   const record=doc(recordsRef(code),edit.id);
   await runTransaction(db,async transaction=>{
     const [room,rec]=await Promise.all([transaction.get(ref),transaction.get(record)]);
-    if(room.data()?.ownerDeviceId!==deviceId) throw new Error('只有房主可以修改');
-    if(!rec.exists() || (rec.data().scoreGeneration||'')!==(room.data().scoreGeneration||'')) throw new Error('這筆計分已清除');
+    const data=room.data();
+    if(data?.ownerDeviceId!==deviceId || !roomIsActive(data)) throw new Error('只有目前的房主可以修改');
+    if(!rec.exists() || (rec.data().scoreGeneration||'')!==(data.scoreGeneration||'')) throw new Error('這筆計分已清除');
     transaction.update(record,{items,note:edit.note,editedAt:serverTimestamp(),editedAtMs:Date.now()});
-    transaction.update(ref,roomActivity());
+    const activity=roomActivity();
+    if(data.lastScore?.id===edit.id) activity.lastScore=scoreMarker(edit.id,{...rec.data(),items});
+    transaction.update(ref,activity);
   });
   state.recordEdit=null; state.modal='history'; toast('已修改');
 }
 async function savePlayers(){
   if(!isOwner()) return toast('只有房主可以修改玩家');
-  const {code,startGeneration}=state.room;
-  const current=state.room.players.map(p=>({
+  const active=state.room;
+  const {code,startGeneration}=active;
+  const draft=state.manageDraft;
+  const current=active.players.map(p=>({
     id:p.id,
-    name:document.querySelector(`[data-name="${p.id}"]`).value.trim(),
-    startScore:readPoints(document.querySelector(`[data-start="${p.id}"]`).value)
+    name:(draft.players[p.id]?.name??p.name).trim(),
+    startScore:readPoints(draft.players[p.id]?.start??p.startScore)
   }));
-  const newName=$('#newPlayer').value.trim();
-  const newStart=readPoints($('#newStart').value);
+  const newName=draft.newName.trim();
+  const newStart=readPoints(draft.newStart);
   const names=current.map(p=>p.name).concat(newName?[newName]:[]);
   if(names.some(name=>!name)) return toast('玩家暱稱不可空白');
   if(new Set(names).size!==names.length) return toast('玩家暱稱不可重複');
   if(current.some(p=>!Number.isFinite(p.startScore)) || !Number.isFinite(newStart)) return toast('請確認起始分數格式');
-  const values=$$('.quickSet').filter(i=>i.value.trim()!=='').map(i=>Number(i.value));
-  if(values.some(n=>!Number.isFinite(n) || n<0)) return toast('快速鍵請輸入 0 或正數');
   const newId=uid();
   await runTransaction(db,async transaction=>{
     const ref=roomRef(code);
     const snapshot=await transaction.get(ref);
     const room=snapshot.data();
-    if(room?.ownerDeviceId!==deviceId) throw new Error('只有房主可以修改');
+    if(room?.ownerDeviceId!==deviceId || !roomIsActive(room)) throw new Error('只有目前的房主可以修改');
     if((room.startGeneration||'')!==(startGeneration||'')) throw new Error('計分已清空，請重新開啟玩家設定');
     const actual=await getDocs(playersRef(code));
     const seenIds=new Set(current.map(p=>p.id));
@@ -855,9 +1066,69 @@ async function savePlayers(){
       });
     }
     const owner=current.find(p=>p.id===room.ownerPlayerId);
-    transaction.update(ref,{quickValues:values,...(owner?{ownerName:owner.name}:{}),...roomActivity()});
+    transaction.update(ref,{...(owner?{ownerName:owner.name}:{}),...roomActivity()});
   });
-  state.modal=null; toast('已儲存');
+  if(state.room===active){
+    draft.players={}; draft.newName=''; draft.newStart='0';
+    toast('玩家已儲存');
+  }
+}
+
+async function saveQuickSettings(){
+  const active=state.room;
+  const values=state.manageDraft.quick.filter(value=>value.trim()!=='').map(Number);
+  if(values.some(value=>!Number.isFinite(value) || value<0)) return toast('快速鍵請輸入 0 或正數');
+  const sorted=sortQuickValues(values);
+  const ref=roomRef(active.code);
+  await runTransaction(db,async transaction=>{
+    const room=(await transaction.get(ref)).data();
+    if(!room || !roomIsActive(room)) throw new Error('房間已關閉或逾時');
+    if(room.ownerDeviceId!==deviceId){
+      const id=roomPlayerId({...room,code:active.code});
+      if(!id || !(await transaction.get(doc(playersRef(active.code),id))).exists()){
+        throw new Error('請先以玩家暱稱加入房間');
+      }
+    }
+    transaction.update(ref,{quickValues:sorted,...roomActivity()});
+  });
+  if(state.room!==active) return;
+  if(state.manageDraft) state.manageDraft.quick=sorted.map(String);
+  toast('快速鍵已儲存');
+}
+
+async function transferOwner(id){
+  if(!isOwner()) return toast('只有房主可以轉移');
+  const active=state.room;
+  const player=active.players.find(p=>p.id===id);
+  if(!player?.playerDeviceId || player.playerDeviceId===deviceId) return toast('請等這位玩家用自己的裝置加入');
+  if(!confirm('確定將房主轉移給「'+player.name+'」？')) return;
+  const ref=roomRef(active.code);
+  const updated=await runTransaction(db,async transaction=>{
+    const [roomSnap,target]=await Promise.all([
+      transaction.get(ref),transaction.get(doc(playersRef(active.code),id))
+    ]);
+    const room=roomSnap.data();
+    if(room?.ownerDeviceId!==deviceId || !roomIsActive(room)) throw new Error('只有目前的房主可以轉移');
+    const next=target.data();
+    if(!next || next.playerDeviceId!==player.playerDeviceId || id===room.ownerPlayerId){
+      throw new Error('玩家狀態已變更，請重新選擇');
+    }
+    const ownership={ownerDeviceId:next.playerDeviceId,ownerPlayerId:id,ownerName:next.name};
+    if(room.ownerPlayerId){
+      const previous=await transaction.get(doc(playersRef(active.code),room.ownerPlayerId));
+      if(previous.exists() && previous.data().playerDeviceId!==deviceId){
+        transaction.update(previous.ref,{playerDeviceId:deviceId});
+      }
+    }
+    transaction.update(ref,{...ownership,...roomActivity()});
+    return room.ownerPlayerId;
+  });
+  if(updated) localStorage.setItem(niuSeatKey(active.code),updated);
+  if(state.room===active){
+    state.modal=null;
+    state.manageDraft=null;
+    toast('房主已轉移');
+  }
 }
 
 async function toggleAutoBalance(){
@@ -865,18 +1136,27 @@ async function toggleAutoBalance(){
   const ref=roomRef(state.room.code);
   await runTransaction(db,async transaction=>{
     const snap=await transaction.get(ref);
-    if(snap.data()?.ownerDeviceId!==deviceId) throw new Error('只有房主可以切換自動計算');
+    const room=snap.data();
+    if(room?.ownerDeviceId!==deviceId || !roomIsActive(room)) throw new Error('只有目前的房主可以切換自動計算');
     transaction.update(ref,{autoBalance:snap.data().autoBalance===false,...roomActivity()});
   });
 }
 
 async function removePlayer(id){
   if(!isOwner()) return toast('只有房主可以移除玩家');
-  if(state.room.players.length<=1) return toast('至少需保留 1 位玩家');
-  if(id===state.room.ownerPlayerId) return toast('房主玩家不可直接移除');
+  const active=state.room;
+  if(active.players.length<=1) return toast('至少需保留 1 位玩家');
+  if(id===active.ownerPlayerId) return toast('房主玩家不可直接移除');
   if(!confirm('確定要移除這位玩家？相關歷史紀錄仍會保留，但名稱可能顯示為玩家。')) return;
-  await deleteDoc(doc(db,'rooms',state.room.code,'players',id));
-  toast('已移除玩家');
+  const ref=roomRef(active.code);
+  await runTransaction(db,async transaction=>{
+    const room=(await transaction.get(ref)).data();
+    if(room?.ownerDeviceId!==deviceId || !roomIsActive(room)) throw new Error('只有目前的房主可以移除玩家');
+    if(id===room.ownerPlayerId) throw new Error('房主玩家不可直接移除');
+    transaction.delete(doc(playersRef(active.code),id));
+    transaction.update(ref,roomActivity());
+  });
+  if(state.room===active) toast('已移除玩家');
 }
 async function clearRoomRecords(){
   if(!isOwner()) return toast('只有房主可以清除本局');
@@ -889,8 +1169,8 @@ async function clearRoomRecords(){
     const ref=roomRef(code);
     const previous=await runTransaction(db,async transaction=>{
       const room=(await transaction.get(ref)).data();
-      if(room?.ownerDeviceId!==deviceId) throw new Error('只有房主可以清除計分');
-      transaction.update(ref,{scoreGeneration:generation,niuniu:null,...roomActivity()});
+      if(room?.ownerDeviceId!==deviceId || !roomIsActive(room)) throw new Error('只有目前的房主可以清除計分');
+      transaction.update(ref,{scoreGeneration:generation,lastScore:null,niuniu:null,...roomActivity()});
       return room.scoreGeneration||'';
     });
     // 切換記分世代後才刪舊紀錄，避免清空時刪到別人剛提交的新分數。
@@ -911,20 +1191,38 @@ async function clearRoomRecords(){
 async function closeRoom(){
   if(!isOwner()) return toast('只有房主可以關閉房間');
   if(!confirm('確定關閉房間？關閉後其他人將無法再進入。')) return;
+  const code=state.room.code;
   setLoading('關閉房間中');
-  try{ await deleteRoomTree(state.room.code); leaveRoom(); toast('房間已關閉'); }
+  try{ await closeRoomData(code); if(state.room?.code===code) leaveRoom(); toast('房間已關閉'); }
   finally{ setLoading(''); }
 }
 async function closeExpiredRoom(code){
-  try{ await deleteRoomTree(code); }catch(e){ console.warn(e); }
+  try{ await closeRoomData(code,true); }catch(e){ console.warn(e); }
   if(state.room?.code===code){ leaveRoom(); render(); }
 }
-async function deleteRoomTree(code){
-  const batch=writeBatch(db);
-  const ps=await getDocs(playersRef(code)); ps.forEach(d=>batch.delete(d.ref));
-  const rs=await getDocs(recordsRef(code)); rs.forEach(d=>batch.delete(d.ref));
-  batch.delete(roomRef(code));
-  await batch.commit();
+async function closeRoomData(code,expired=false){
+  const ref=roomRef(code);
+  const closing=await runTransaction(db,async transaction=>{
+    const room=(await transaction.get(ref)).data();
+    if(!room || room.closed) return false;
+    if(expired && roomIsActive(room)) return false;
+    if(!expired && room.ownerDeviceId!==deviceId) throw new Error('只有目前的房主可以關閉房間');
+    transaction.update(ref,{closed:true});
+    return true;
+  });
+  if(!closing) return;
+  try{
+    const [players,records]=await Promise.all([getDocsFromServer(playersRef(code)),getDocsFromServer(recordsRef(code))]);
+    const docs=[...players.docs,...records.docs];
+    for(let i=0;i<docs.length;i+=450){
+      const batch=writeBatch(db);
+      docs.slice(i,i+450).forEach(snapshot=>batch.delete(snapshot.ref));
+      await batch.commit();
+    }
+    const batch=writeBatch(db);
+    batch.delete(ref);
+    await batch.commit();
+  }catch(error){ console.warn('無法刪除已關閉的房間資料',error); }
 }
 
 const last = new URLSearchParams(location.search).get('room') || '';
