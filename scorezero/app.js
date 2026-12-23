@@ -1,7 +1,7 @@
 import { initializeApp } from 'https://www.gstatic.com/firebasejs/12.0.0/firebase-app.js';
 import { FieldPath, getFirestore, doc, getDoc, getDocFromServer, getDocs, getDocsFromServer, collection, onSnapshot, serverTimestamp, query, orderBy, writeBatch, runTransaction } from 'https://www.gstatic.com/firebasejs/12.0.0/firebase-firestore.js';
 
-import { newGame, playGame, revealCards, gameView } from './niuniu.js?v=beta17';
+import { newGame, playGame, revealCards, gameView } from './niuniu.js?v=beta18';
 
 const firebaseConfig = {
   apiKey: "AIzaSyBy1ViD4JUwfYCttJPB6iLvGNk3JOh5pwc",
@@ -15,8 +15,8 @@ const firebaseConfig = {
 
 const app = initializeApp(firebaseConfig);
 const db = getFirestore(app);
-const VERSION = 'ScoreZero beta17';
-const ROOM_VERSIONS = [VERSION, 'ScoreZero beta16', 'ScoreZero beta15', 'ScoreZero beta14', 'ScoreZero beta13', 'ScoreZero beta12'];
+const VERSION = 'ScoreZero beta18';
+const ROOM_VERSIONS = [VERSION, 'ScoreZero beta17', 'ScoreZero beta16', 'ScoreZero beta15', 'ScoreZero beta14', 'ScoreZero beta13', 'ScoreZero beta12'];
 const DEVICE_KEY = 'scorezero_device_id_beta12';
 const LAST_ROOM_KEY = 'scorezero_last_room_beta12';
 const LAST_NICKNAME_KEY = 'scorezero_last_nickname';
@@ -70,8 +70,14 @@ function toast(t,type=''){
   toastTimer=setTimeout(()=>{state.toast=''; state.toastType=''; render();},type?1400:2200);
 }
 function clearSubs(){
-  roomSync?.sources.forEach(source=>source.unsubscribe?.());
+  roomSync?.sources.forEach(source=>{
+    source.unsubscribe?.();
+    clearTimeout(source.retryTimer);
+  });
   clearTimeout(roomSync?.reveals.timer);
+  clearTimeout(roomSync?.scoreRepairTimer);
+  clearTimeout(roomSync?.scoreRetryTimer);
+  clearInterval(roomSync?.healthTimer);
   roomSync=null;
 }
 function sortPlayers(players){ return [...players].sort((a,b)=>(a.order||0)-(b.order||0)); }
@@ -94,12 +100,20 @@ async function setAwake(on){
 
 document.addEventListener('visibilitychange', async () => {
   if(document.visibilityState !== 'visible') return;
-  void refreshRoom();
+  void refreshRoom(false,true);
+  if(roomSync) scheduleNiuReveals(roomSync);
   if(state.awake){
     try{ if('wakeLock' in navigator) state.wakeLock = await navigator.wakeLock.request('screen'); }catch(e){}
   }
 });
-window.addEventListener('online',()=>{ void refreshRoom(); });
+window.addEventListener('online',()=>{
+  void refreshRoom(false,true);
+  if(roomSync){
+    scheduleNiuReveals(roomSync);
+    if(state.pendingRecord?.retryRequested) scheduleScoreRetry(roomSync,state.pendingRecord,0);
+  }
+});
+window.addEventListener('offline',()=>scheduleRoomRender());
 
 let overlayTouchY=null;
 document.addEventListener('touchstart',event=>{
@@ -117,7 +131,11 @@ document.addEventListener('touchmove',event=>{
 
 function withNetworkTimeout(promise,message){
   let timer;
-  const timeout=new Promise((_,reject)=>{ timer=setTimeout(()=>reject(new Error(message)),NETWORK_TIMEOUT_MS); });
+  const timeout=new Promise((_,reject)=>{ timer=setTimeout(()=>{
+    const error=new Error(message);
+    error.code='scorezero-timeout';
+    reject(error);
+  },NETWORK_TIMEOUT_MS); });
   return Promise.race([promise,timeout]).finally(()=>clearTimeout(timer));
 }
 
@@ -150,36 +168,103 @@ function subscribeRoom(code, initialData={}, initialPlayers=[]){
   calcScores(room);
   Object.assign(state,{room,pendingRecord:null,scoreAnimation:null,scoreSending:false,refreshing:false,manageDraft:null});
   const sync={
-    room, committed:new Map(), reveals:{queued:[],sending:[],timer:null},
+    room, committed:new Map(), reveals:{queued:[],sending:[],timer:null,retryDelay:0},
     sources:[
       {ref:roomRef(code),read:getDocFromServer,apply:applyRoomSnapshot},
       {ref:playerQuery(code),read:getDocsFromServer,apply:applyPlayerSnapshot},
       {ref:recordQuery(code),read:getDocsFromServer,apply:applyRecordSnapshot}
-    ].map(source=>({...source,revision:0,server:false}))
+    ].map(source=>({...source,revision:0,server:false,retryDelay:1000}))
   };
   roomSync=sync;
   watchRoom(sync);
+  sync.healthTimer=setInterval(()=>{ void checkRoomHealth(sync); },12000);
   localStorage.setItem(LAST_ROOM_KEY,code);
 }
 
 function watchRoom(sync){
   for(const source of sync.sources){
     if(source.unsubscribe) continue;
+    clearTimeout(source.retryTimer);
+    source.retryTimer=null;
+    const token=source.watchToken=Symbol();
     source.unsubscribe=onSnapshot(source.ref,{includeMetadataChanges:true},snapshot=>{
-      if(roomSync!==sync) return;
+      if(roomSync!==sync || source.watchToken!==token) return;
       const cached=snapshot.metadata.fromCache;
+      source.connected=!cached;
       if(cached && (source.server || (source===sync.sources[0] && sync.room.version))) return;
-      if(!cached){ source.server=true; source.revision++; }
+      if(!cached){ source.server=true; source.revision++; source.retryDelay=1000; }
+      const fingerprint=JSON.stringify(snapshot.docs
+        ? snapshot.docs.map(d=>[d.id,d.data()])
+        : snapshot.data());
+      const confirmed=!cached && !snapshot.metadata.hasPendingWrites;
+      if(source.fingerprint===fingerprint && source.confirmed===confirmed) return;
+      source.fingerprint=fingerprint;
+      source.confirmed=confirmed;
       const message=source.apply(sync,snapshot);
       if(message) toast(message,message==='已提交'?'scoreSaved':'');
-      else render();
+      else scheduleRoomRender();
     },error=>{
-      if(roomSync!==sync) return;
+      if(roomSync!==sync || source.watchToken!==token) return;
       source.unsubscribe=null;
+      source.connected=false;
+      source.fingerprint=undefined;
       console.warn('房間即時同步中斷',error);
-      toast('即時同步中斷，請按「重新載入」');
+      scheduleRoomRender();
+      source.retryTimer=setTimeout(()=>{
+        if(roomSync!==sync) return;
+        source.retryTimer=null;
+        watchRoom(sync);
+      },source.retryDelay);
+      source.retryDelay=Math.min(source.retryDelay*2,15000);
     });
   }
+}
+
+// A room update carries the ID of the latest committed score. If the
+// independent records listener misses it, repair that query automatically.
+function scheduleScoreRepair(sync){
+  const marker=sync.room.lastScore;
+  if(!marker?.id || typeof marker.key!=='string' || (marker.generation||'')!==(sync.room.scoreGeneration||'')) return;
+  const record=sync.room.allRecords.find(r=>r.id===marker.id);
+  if(record && scoreKey(record.items)===marker.key) return;
+  if(sync.scoreRepairTimer) return;
+  sync.scoreRepairTimer=setTimeout(async()=>{
+    sync.scoreRepairTimer=null;
+    if(roomSync!==sync || navigator.onLine===false) return;
+    const latest=sync.room.lastScore;
+    if(!latest?.id || typeof latest.key!=='string' || (latest.generation||'')!==(sync.room.scoreGeneration||'')) return;
+    const local=sync.room.allRecords.find(r=>r.id===latest.id);
+    if(local && scoreKey(local.items)===latest.key) return;
+    const source=sync.sources[2], revision=source.revision;
+    try{
+      const snapshot=await withNetworkTimeout(source.read(source.ref),'紀錄讀取逾時');
+      if(roomSync!==sync || revision!==source.revision) return;
+      sync.scoreRepairDelay=1000;
+      source.apply(sync,snapshot);
+      scheduleRoomRender();
+    }catch(error){
+      console.warn('計分補同步失敗',error);
+      sync.scoreRepairDelay=Math.min((sync.scoreRepairDelay||300)*2,10000);
+      if(roomSync===sync) scheduleScoreRepair(sync);
+    }
+  },sync.scoreRepairDelay||300);
+}
+
+async function checkRoomHealth(sync){
+  if(roomSync!==sync || document.visibilityState!=='visible' || navigator.onLine===false || sync.healthChecking || state.refreshing) return;
+  sync.healthChecking=true;
+  try{
+    const source=sync.sources[0], revision=source.revision;
+    const snapshot=await withNetworkTimeout(source.read(source.ref),'房間讀取逾時');
+    if(roomSync!==sync || revision!==source.revision) return;
+    const data=snapshot.data();
+    const fingerprint=JSON.stringify(data);
+    if(source.fingerprint!==fingerprint || sync.sources.some(s=>!s.connected)){
+      await refreshRoom(false,true);
+    }else scheduleScoreRepair(sync);
+  }catch(error){
+    if(roomSync===sync) scheduleRoomRender();
+  }finally{ sync.healthChecking=false; }
 }
 
 function applyRoomSnapshot(sync,snapshot){
@@ -201,6 +286,7 @@ function applyRoomSnapshot(sync,snapshot){
     if(['confirmScore','editRecord'].includes(state.modal)) state.modal=null;
   }else if(wasAuto!==autoBalanceOn()) autoFillQuick();
   calcScores(sync.room);
+  scheduleScoreRepair(sync);
 }
 
 function applyPlayerSnapshot(sync,snapshot){
@@ -233,17 +319,29 @@ function applyRecordSnapshot(sync,snapshot){
     for(const id of ids) sync.committed.delete(id);
   }
   updateRoomRecords(sync,records.concat([...sync.committed.values()].filter(r=>!ids.has(r.id))));
+  const latest=sync.room.lastScore;
+  if(!latest || sync.room.allRecords.some(r=>r.id===latest.id && scoreKey(r.items)===latest.key)) sync.scoreRepairDelay=0;
   if(!snapshot.metadata.fromCache && !snapshot.metadata.hasPendingWrites && ids.has(state.pendingRecord?.id)){
     finishScore(state.pendingRecord);
   }
+  scheduleScoreRepair(sync);
 }
 
-async function refreshRoom(manual=false){
+async function refreshRoom(manual=false,restart=false){
   const sync=roomSync;
   if(!sync || state.refreshing) return;
   const previous=manual?new Map([['sum',total()],...sync.room.players.map(p=>[p.id,p.score])]):null;
   state.refreshing=true;
   if(manual) render();
+  if(manual || restart){
+    for(const source of sync.sources){
+      source.watchToken=null;
+      source.unsubscribe?.();
+      source.unsubscribe=null;
+      source.fingerprint=undefined;
+      source.connected=false;
+    }
+  }
   watchRoom(sync);
   const revisions=sync.sources.map(source=>source.revision);
   const results=await Promise.allSettled(sync.sources.map(source=>
@@ -256,6 +354,7 @@ async function refreshRoom(manual=false){
     const source=sync.sources[i];
     if(result.status!=='fulfilled' || revisions[i]!==source.revision) continue;
     source.server=true;
+    source.connected=true;
     message=source.apply(sync,result.value)||message;
     if(roomSync!==sync) break;
   }
@@ -268,7 +367,7 @@ async function refreshRoom(manual=false){
     }
     toast(complete?'已重新載入房間與分數':'部分資料未能載入，請確認連線後再試');
   }
-  else render();
+  else scheduleRoomRender();
 }
 
 function leaveRoom(){
@@ -281,8 +380,51 @@ function leaveRoom(){
 }
 
 
+let roomRenderFrame=0;
+let pressingButton=false;
+let renderAfterPress=false;
+function scheduleRoomRender(){
+  if(roomRenderFrame) return;
+  roomRenderFrame=requestAnimationFrame(()=>{
+    roomRenderFrame=0;
+    render();
+  });
+}
+document.addEventListener('pointerdown',event=>{
+  if(event.target.closest?.('button')) pressingButton=true;
+},true);
+function releaseButton(){
+  pressingButton=false;
+  if(renderAfterPress){ renderAfterPress=false; scheduleRoomRender(); }
+}
+document.addEventListener('pointerup',releaseButton,true);
+document.addEventListener('pointercancel',releaseButton,true);
+window.addEventListener('blur',releaseButton);
+
+// During a reveal round, keep the actual card buttons in the DOM. A remote
+// player's flip or a metadata notification must not replace a touched card.
+function patchRevealNode(current,next){
+  if(current.nodeType!==next.nodeType || current.nodeName!==next.nodeName){
+    current.replaceWith(next.cloneNode(true));
+    return;
+  }
+  if(current.nodeType!==Node.ELEMENT_NODE){
+    if(current.nodeValue!==next.nodeValue) current.nodeValue=next.nodeValue;
+    return;
+  }
+  for(const attr of [...current.attributes]) if(!next.hasAttribute(attr.name)) current.removeAttribute(attr.name);
+  for(const attr of next.attributes) if(current.getAttribute(attr.name)!==attr.value) current.setAttribute(attr.name,attr.value);
+  const oldChildren=[...current.childNodes], newChildren=[...next.childNodes];
+  for(let i=0;i<newChildren.length;i++){
+    if(oldChildren[i]) patchRevealNode(oldChildren[i],newChildren[i]);
+    else current.append(newChildren[i].cloneNode(true));
+  }
+  for(const old of oldChildren.slice(newChildren.length)) old.remove();
+}
+
 function render(){
   if(!state.bootReady){ return; }
+  if(pressingButton){ renderAfterPress=true; return; }
   const focusedInput=document.activeElement?.closest?.('#app input[id]');
   const selection=focusedInput && [focusedInput.id,focusedInput.selectionStart,focusedInput.selectionEnd];
   const sheetScroll=$('.modal')?.dataset.modal===state.modal ? $('.sheet')?.scrollTop : 0;
@@ -293,7 +435,20 @@ function render(){
   const wrap=game?' inert':'';
   document.body.classList.toggle('light',state.light);
   document.body.classList.toggle('overlayOpen',Boolean(game||state.modal));
-  $('#app').innerHTML = `<div class="wrap"${wrap}>${views[state.screen]()}</div>${state.toast?`<div class="toast ${state.toastType||''}" role="status">${esc(state.toast)}</div>`:''}${!game&&state.modal?modals[state.modal]():''}${game?gameView(game,roomPlayerId(state.room),isOwner(),esc,fmt):''}${state.loading?loadingView(state.loading):''}`;
+  const html=`<div class="wrap"${wrap}>${views[state.screen]()}</div>${state.toast?`<div class="toast ${state.toastType||''}" role="status">${esc(state.toast)}</div>`:''}${!game&&state.modal?modals[state.modal]():''}${game?gameView(game,roomPlayerId(state.room),isOwner(),esc,fmt):''}${state.loading?loadingView(state.loading):''}`;
+  const appRoot=$('#app');
+  if(keepOverlay && game.stage==='reveal' && oldOverlay.dataset.niuRound===String(game.round)){
+    const template=document.createElement('template');
+    template.innerHTML=html;
+    const nextOverlay=template.content.querySelector('.niuOverlay');
+    patchRevealNode(oldOverlay,nextOverlay);
+    for(const node of [...appRoot.children]) if(node!==oldOverlay) node.remove();
+    for(const node of [...template.content.children]){
+      if(node===nextOverlay) continue;
+      if(node.classList.contains('loadingLayer')) appRoot.append(node);
+      else appRoot.insertBefore(node,oldOverlay);
+    }
+  }else appRoot.innerHTML=html;
   const modal=$('.modal');
   if(modal) modal.dataset.modal=state.modal;
   bind();
@@ -373,6 +528,7 @@ function bindEntranceArtwork(){
 }
 
 const RELEASES = [
+  ['beta18','改善多裝置計分同步、斷線自動恢復、妞妞開牌及失敗重送。'],
   ['beta17','調整玩家管理與房主轉移，重新載入時分數會翻動。改善視窗捲動及妞妞開牌反應。'],
   ['beta16','改善送分與分數同步，新增房內重新整理。5 秒內防止重複送出相同分數。全房玩家可調整快速鍵，儲存後自動排序。房主可在玩家管理中轉移權限。'],
   ['beta15','妞妞顯示最大牌與比牌結果，無妞改稱無點。'],
@@ -641,7 +797,6 @@ function displayedNiuGame(sync){
 function queueNiuReveal(sync,action){
   const game=displayedNiuGame(sync);
   if(game?.stage!=='reveal') return;
-  if(navigator.onLine===false) return toast('目前離線，請恢復連線後再開牌');
   const actor=roomPlayerId(sync.room);
   try{
     if(revealCards(game,[action],actor)===game) return;
@@ -654,23 +809,29 @@ function queueNiuReveal(sync,action){
 function scheduleNiuReveals(sync){
   const group=sync.reveals;
   if(group.timer || group.sending.length || !group.queued.length) return;
-  group.timer=setTimeout(()=>{ group.timer=null; void flushNiuReveals(sync); },50);
+  group.timer=setTimeout(()=>{ group.timer=null; void flushNiuReveals(sync); },group.retryDelay||35);
 }
 
 async function flushNiuReveals(sync){
   if(roomSync!==sync) return;
   const {room,reveals:group}=sync;
+  if(navigator.onLine===false){
+    group.retryDelay=1000;
+    scheduleNiuReveals(sync);
+    return;
+  }
   const expected=room.niuniu;
   group.sending=group.queued.splice(0).filter(move=>sameRevealRound(move.game,expected));
   if(!group.sending.length) return;
+  const sending=group.sending;
   const ref=roomRef(room.code);
   try{
-    const confirmed=await runTransaction(db,async transaction=>{
+    const write=runTransaction(db,async transaction=>{
       const fresh=(await transaction.get(ref)).data();
       if(!fresh || !roomIsActive(fresh) || !sameRevealRound(expected,fresh.niuniu)) return null;
       const game=fresh.niuniu;
       const actor=roomPlayerId({...fresh,code:room.code});
-      const actions=group.sending.filter(move=>move.actor===actor).map(move=>move.action);
+      const actions=sending.filter(move=>move.actor===actor).map(move=>move.action);
       const next=revealCards(game,actions,actor);
       if(next!==game){
         const fields=Object.entries(next.hands).filter(([id,hand])=>hand!==game.hands[id])
@@ -679,11 +840,19 @@ async function flushNiuReveals(sync){
         transaction.update(ref,'lastActiveAtMs',activity.lastActiveAtMs,'expiresAtMs',activity.expiresAtMs,...fields);
       }
       return next;
-    });
+    },{maxAttempts:3});
+    const confirmed=await withNetworkTimeout(write,'開牌同步逾時');
     if(roomSync===sync && sameRevealRound(room.niuniu,confirmed)) room.niuniu=mergeOpenCards(room.niuniu,confirmed);
+    group.retryDelay=0;
   }catch(error){
     console.warn('妞妞開牌同步失敗',error);
-    if(roomSync===sync) toast('開牌同步失敗，請再點一次');
+    if(roomSync===sync && sameRevealRound(room.niuniu,expected)){
+      // Replaying these actions is safe: open cards only change from false
+      // to true and the transaction checks the session and round.
+      group.queued.unshift(...sending);
+      group.retryDelay=Math.min(group.retryDelay?group.retryDelay*2:300,5000);
+      scheduleRoomRender();
+    }
   }finally{
     group.sending=[];
     if(roomSync===sync){ render(); scheduleNiuReveals(sync); }
@@ -693,8 +862,9 @@ async function flushNiuReveals(sync){
 async function niuAction(type,params={}){
   if(type==='lobby'){ leaveRoom(); render(); return; }
   const sync=roomSync;
-  if(!sync || sync.niuPending) return;
+  if(!sync) return;
   if(type==='reveal' || type==='forceAll') return queueNiuReveal(sync,{type,...params});
+  if(sync.niuPending) return;
   if(type==='settle' && (sync.reveals.queued.length || sync.reveals.sending.length)) return;
   const active=sync.room;
   if(type==='crown'){
@@ -713,7 +883,7 @@ async function niuAction(type,params={}){
   sync.niuPending=type;
   if(type!=='crown') render();
   try{
-    await runTransaction(db,async transaction=>{
+    const result=await withNetworkTimeout(runTransaction(db,async transaction=>{
       const room=(await transaction.get(ref)).data();
       if(!room||!roomIsActive(room)) throw new Error('房間已關閉或逾期');
       const owner=room.ownerDeviceId===deviceId;
@@ -723,8 +893,9 @@ async function niuAction(type,params={}){
         const players=(await getDocs(query(playersRef(code),orderBy('order','asc')))).docs
           .map(d=>({id:d.id,...d.data()}));
         const niuniu=newGame(players,room.ownerPlayerId,uid()+Date.now().toString(36));
-        transaction.update(ref,{niuniu,...roomActivity()});
-        return;
+        const activity=roomActivity();
+        transaction.update(ref,{niuniu,...activity});
+        return {niuniu,activity};
       }
       if(!current||!expected||current.session!==expected.session||
         current.round!==expected.round||current.stage!==expected.stage) return;
@@ -754,7 +925,16 @@ async function niuAction(type,params={}){
         activity.lastScore=scoreMarker(record.id,scoring);
       }
       transaction.update(ref,{niuniu,...activity});
-    });
+      return {niuniu,activity};
+    },{maxAttempts:3}),'妞妞同步逾時，請稍後再試');
+    if(result && roomSync===sync){
+      const current=sync.room.niuniu;
+      if((!current && !expected) || (current && expected && current.session===expected.session &&
+        current.round===expected.round && current.stage===expected.stage)){
+        Object.assign(sync.room,result.activity,{niuniu:result.niuniu});
+        scheduleScoreRepair(sync);
+      }
+    }
   }catch(error){
     console.error(error);
     if(state.room?.code===code) toast(error.code?'妞妞同步失敗，請再試一次':(error.message||'妞妞同步失敗'));
@@ -768,6 +948,12 @@ function bindNiuniu(previous,scroll){
   $('.niuOverlay').scrollTop=scroll;
   const settle=$('.niuOverlay [data-niu-action="settle"]');
   const {queued,sending}=roomSync.reveals;
+  const pendingNotice=$('[data-reveal-sync]');
+  if(pendingNotice){
+    const pending=queued.length||sending.length;
+    pendingNotice.hidden=!pending;
+    pendingNotice.textContent=navigator.onLine===false?'離線，開牌已保留':'開牌同步中…';
+  }
   if(settle && !settle.disabled && (queued.length || sending.length)){
     settle.disabled=true;
     settle.textContent='開牌同步中…';
@@ -1071,11 +1257,30 @@ function finishScore(pending){
   $('.scoreCard')?.scrollIntoView({block:'start'});
 }
 
+function scheduleScoreRetry(sync,pending,delay){
+  if(roomSync!==sync || state.pendingRecord!==pending || !pending.retryRequested) return;
+  clearTimeout(sync.scoreRetryTimer);
+  sync.scoreRetryTimer=setTimeout(()=>{
+    sync.scoreRetryTimer=null;
+    if(roomSync!==sync || state.pendingRecord!==pending || !pending.retryRequested) return;
+    if(navigator.onLine===false || state.busy || state.scoreSending){
+      scheduleScoreRetry(sync,pending,1000);
+      return;
+    }
+    void submitRecord();
+  },delay);
+}
+
 async function submitRecord(){
   const pending=state.pendingRecord;
   const sync=roomSync;
   if(!pending || !sync || state.busy || state.scoreSending) return;
-  if(navigator.onLine===false) return toast('目前離線，已保留分數。恢復連線後可再送出');
+  pending.retryRequested=true;
+  if(navigator.onLine===false){
+    scheduleScoreRetry(sync,pending,1000);
+    return toast('目前離線，已保留分數，恢復連線後自動送出');
+  }
+  clearTimeout(sync.scoreRetryTimer);
   state.scoreSending=true;
   render();
   try{
@@ -1123,7 +1328,15 @@ async function submitRecord(){
   }catch(error){
     if(roomSync!==sync || state.pendingRecord!==pending) return;
     if(error.code) console.warn('計分提交失敗',error);
-    toast(error.code?'送出失敗，已保留分數。請確認連線後再試':error.message);
+    const retryable=['unavailable','deadline-exceeded','aborted','cancelled','scorezero-timeout'].includes(error.code) || navigator.onLine===false;
+    if(retryable){
+      pending.retryDelay=Math.min(pending.retryDelay?pending.retryDelay*2:1000,10000);
+      scheduleScoreRetry(sync,pending,pending.retryDelay);
+      toast('尚未確認送出，已保留分數，將自動重試');
+    }else{
+      pending.retryRequested=false;
+      toast(error.code?'送出失敗，已保留分數。請確認連線後再試':error.message);
+    }
   }finally{
     if(roomSync===sync && state.pendingRecord===pending){
       state.scoreSending=false;
@@ -1389,3 +1602,4 @@ if('serviceWorker' in navigator){
   navigator.serviceWorker.register('./sw.js').catch(e=>console.warn('Service worker registration failed',e));
 }
 setTimeout(()=>{ state.bootReady=true; render(); }, 500);
+

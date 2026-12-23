@@ -236,10 +236,12 @@ function gameHtml(){
   const ready=state.stage==='ready';
   return '<div class="table"><div class="row"><div><h2>妞妞牌桌</h2><p class="muted">莊家 '+esc(pname(state.banker))+' · 底注 '+state.settings.base+' 點</p></div><span class="tag">'+(ready?'準備發牌':'第 '+state.round+' 局')+'</span></div><div class="statusbar"><span>'+ (state.settings.bankerMode==='fixed'?'固定莊家':'輪流當莊')+'</span><span>'+(state.settings.deckMode==='new'?'每局新牌':'同副牌 · 剩 '+state.deck.length+' 張')+'</span></div>'+(!ready?'<div class="hands">'+[...state.players].sort((a,b)=>Number(b.id===me)-Number(a.id===me)).map(handHtml).join('')+'</div>':'<p class="notice">'+(banker()?'由你按下發牌，所有玩家各獲得五張。':'等待莊家發牌。')+'</p>')+'</div><div class="bottom"><span class="muted">'+(ready?'本局尚未發牌':allRevealed()?'全部玩家已開牌，可結算。':'已完成 '+state.players.filter(p=>state.hands[p.id].revealed.every(Boolean)).length+'／'+state.players.length+' 位玩家')+'</span><div class="actions">'+(banker()?(ready?'<button class="alt" data-niu-action="end">結束遊戲</button><button class="gold" data-niu-action="deal">發牌</button>':'<button class="alt" data-niu-action="forceAll">強制全員開牌</button><button class="gold" data-niu-action="settle" '+(!allRevealed()?'disabled':'')+'>結算</button>'):'')+'</div></div>';
 }
-  return `<div class="niuOverlay" data-niu-session="${esc(state.session)}" data-niu-stage="${state.stage}">
+  return `<div class="niuOverlay" data-niu-session="${esc(state.session)}" data-niu-stage="${state.stage}" data-niu-round="${state.round}">
     <section class="dialog" role="dialog" aria-modal="true" aria-label="妞妞遊戲">
       <div class="top"><span class="tag">♠ ScoreZero 妞妞</span><button class="alt" data-niu-action="lobby">返回大廳</button></div>
       ${gameHtml()}
+      <p class="muted" data-reveal-sync role="status" hidden></p>
     </section>
   </div>`;
 }
+
