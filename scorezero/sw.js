@@ -1,5 +1,6 @@
-const CACHE_NAME = 'scorezero-beta18';
-const FILES = ['./','./index.html','./style.css?v=beta18','./app.js?v=beta18','./niuniu.js?v=beta18','./manifest.json?v=beta18','./icon.png','./icon.png?v=beta18','./tribute.webp?v=2','./poker-portrait.webp'];
+const CACHE_NAME = 'scorezero-beta19';
+const FILES = ['./','./index.html','./style.css?v=beta18','./app.js?v=beta19','./niuniu.js?v=beta18','./manifest.json?v=beta18','./icon.png','./icon.png?v=beta18','./tribute.webp?v=2','./poker-portrait.webp',
+  './firebase-config.mjs?v=beta19','./thirteen.html','./thirteen-ui.mjs?v=beta19','./thirteen-transport.mjs?v=beta19','./thirteen-engine.mjs','./thirteen.css?v=beta19'];
 self.addEventListener('install', e => {
   self.skipWaiting();
   e.waitUntil(caches.open(CACHE_NAME).then(c => c.addAll(FILES)));

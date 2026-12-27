@@ -3,20 +3,12 @@ import { FieldPath, getFirestore, doc, getDoc, getDocFromServer, getDocs, getDoc
 
 import { newGame, playGame, revealCards, gameView } from './niuniu.js?v=beta18';
 
-const firebaseConfig = {
-  apiKey: "AIzaSyBy1ViD4JUwfYCttJPB6iLvGNk3JOh5pwc",
-  authDomain: "scorezero-2e170.firebaseapp.com",
-  projectId: "scorezero-2e170",
-  storageBucket: "scorezero-2e170.firebasestorage.app",
-  messagingSenderId: "295828959553",
-  appId: "1:295828959553:web:bf25bc2a20b010d93071c0",
-  measurementId: "G-8KYX2HKL0J"
-};
+import { firebaseConfig } from './firebase-config.mjs?v=beta19';
 
 const app = initializeApp(firebaseConfig);
 const db = getFirestore(app);
-const VERSION = 'ScoreZero beta18';
-const ROOM_VERSIONS = [VERSION, 'ScoreZero beta17', 'ScoreZero beta16', 'ScoreZero beta15', 'ScoreZero beta14', 'ScoreZero beta13', 'ScoreZero beta12'];
+const VERSION = 'ScoreZero beta19';
+const ROOM_VERSIONS = [VERSION, 'ScoreZero beta18', 'ScoreZero beta17', 'ScoreZero beta16', 'ScoreZero beta15', 'ScoreZero beta14', 'ScoreZero beta13', 'ScoreZero beta12'];
 const DEVICE_KEY = 'scorezero_device_id_beta12';
 const LAST_ROOM_KEY = 'scorezero_last_room_beta12';
 const LAST_NICKNAME_KEY = 'scorezero_last_nickname';
@@ -528,6 +520,7 @@ function bindEntranceArtwork(){
 }
 
 const RELEASES = [
+  ['beta19','房主連點皇冠六下可選十三支或妞妞。十三支可設定每注點數，結算自動計入記分板。'],
   ['beta18','改善多裝置計分同步、斷線自動恢復、妞妞開牌及失敗重送。'],
   ['beta17','調整玩家管理與房主轉移，重新載入時分數會翻動。改善視窗捲動及妞妞開牌反應。'],
   ['beta16','改善送分與分數同步，新增房內重新整理。5 秒內防止重複送出相同分數。全房玩家可調整快速鍵，儲存後自動排序。房主可在玩家管理中轉移權限。'],
@@ -547,6 +540,7 @@ const views = {
     const invited=r.ownerTransfer && !isOwner() && roomPlayerId(r)===r.ownerTransfer.playerId;
     return `<div class="topbar"><div><button class="roomTitleBtn" ${isOwner()?'data-act="editRoomName" title="點擊修改房名"':''}>${esc(r.name||'記分房')}${isOwner()?' <span>✏️</span>':''}</button><div class="sub">房號 ${r.code}　${ownerBadge}</div></div><div class="topbarActions"><button class="small reloadRoom" data-act="refreshRoom" ${state.refreshing?'disabled':''}>${state.refreshing?'載入中…':'重新載入'}</button><button class="small roomLobby" data-act="home">返回大廳</button></div></div>
     ${invited?'<div class="card ownerInvite"><span>房主邀請你接任</span><button class="small" data-act="acceptOwner">接任房主</button></div>':''}
+    ${r.thirteen?`<div class="card ownerInvite"><span>十三支牌桌</span><button class="small" data-act="resumeThirteen">${r.thirteen.stage==='done'?'查看十三支結算':'進入十三支'}</button></div>`:''}
     <div class="card scoreCard"><div class="scoreHead"><div class="scoreTitleLine"><h3>目前分數</h3><div class="scoreSumMini ${sum===0?'sumGood':'sumBad'}">總和 <span data-score-value="sum">${fmt(sum)}</span></div></div><span class="pill">${r.players.length} 位玩家</span></div>${[...r.players].sort((a,b)=>b.score-a.score).map(p=>`<div class="player"><div class="pname">${esc(p.name)}<div class="sub">起始 ${p.startScore||0}</div></div><div class="pscore ${scoreClass(p.score)}" data-score-value="${esc(p.id)}">${fmt(p.score)}</div></div>`).join('')}</div>
     <div class="card"><div class="quickHead"><h3>快速計分</h3>${isOwner()?`<button class="secondary small" data-act="toggleAutoBalance" aria-pressed="${autoBalanceOn()}">自動計算：${autoBalanceOn()?'開啟':'關閉'}</button>`:''}</div><div class="quickRows">${r.players.map(p=>quickRow(p)).join('')}</div><button style="width:100%" data-act="submitQuick">提交</button><button style="width:100%;margin-top:8px" class="secondary" data-act="clearQuick">清空快速計分</button></div>
     <div class="card bottomActions"><button class="secondary" data-act="openPlayers">玩家</button><button class="secondary" data-act="openHistory">紀錄</button><button class="secondary" data-act="toggleAwake">${state.awake?'關閉常亮':'螢幕常亮'}</button><button class="secondary" data-act="toggleLight">${state.light?'關燈':'開燈'}</button>${isOwner()?'<button class="danger" data-act="clearRoomRecords">清除本局</button><button class="danger" data-act="closeRoom">關閉房間</button>':''}</div>`;
@@ -562,6 +556,8 @@ function quickRow(p){
 }
 
 const modals = {
+  games(){ return `<div class="modal"><div class="sheet"><div class="sheetHead"><h2>選擇遊戲</h2><button class="secondary closeX" data-act="closeModal" aria-label="關閉">×</button></div>
+    <div class="grid"><button data-act="startThirteen">十三支</button><button class="secondary" data-act="startNiuniu">妞妞</button></div></div></div>`; },
   install(){ return `<div class="modal"><div class="sheet"><h2>加入手機主畫面</h2><div class="installSplash"><div class="splashIcon">♠</div><div><b>ScoreZero 撲克記分板</b><p>安裝後可像 App 一樣從手機桌面開啟。</p></div></div><div class="intro classic"><p>iPhone：請用 Safari 開啟，點下方分享按鈕，選「加入主畫面」。</p><p>Android：若瀏覽器跳出安裝提示，按「安裝」即可；也可從瀏覽器選單加入主畫面。</p><p class="muted">請將 icon.png 放在網站根目錄，路徑為 <code>scorezero/icon.png</code> 或部署後同層的 <code>icon.png</code>。</p></div><div class="grid"><button data-act="shareApp">分享</button><button class="secondary" data-act="closeModal">確定</button></div></div></div>`; },
   create(){ return `<div class="modal"><div class="sheet"><h2>建立房間</h2><div class="field"><label for="roomName">房間名稱</label><input id="roomName" value="${esc(state.createRoomName)}"></div><div class="field"><label>玩家數量</label><div class="counter"><button class="secondary" data-act="decCount" aria-label="減少玩家">－</button><strong>${state.createCount}</strong><button class="secondary" data-act="incCount" aria-label="增加玩家">＋</button></div></div><div class="nameInputs">${createNameInputs()}</div><div class="field"><label for="start">起始點數</label><input id="start" type="number" value="${esc(state.createStart)}" inputmode="numeric"></div><label class="check"><input id="zero" type="checkbox" ${state.createZero?'checked':''}> 開啟總和歸零檢查</label><div class="grid"><button data-act="createRoom">建立</button><button class="secondary" data-act="closeModal">取消</button></div></div></div>`; },
   join(){ return `<div class="modal"><div class="sheet joinSheet"><h2>加入房間</h2><div class="field"><label for="joinName">你的暱稱</label><input id="joinName" placeholder="先輸入暱稱" value="${esc(state.joinName)}"></div><div id="joinLobby">${joinLobbyHtml()}</div><div class="grid"><button data-act="loadRooms" ${state.lobbyLoading?'disabled':''}>查詢目前房間</button><button class="secondary" data-act="closeModal">取消</button></div></div></div>`; },
@@ -876,25 +872,29 @@ async function niuAction(type,params={}){
       return;
     }
     crownCount=0;
+    state.modal='games';
+    render();
+    return;
   }
   const {code,niuniu:expected}=active;
   const ref=roomRef(code);
   const actor=roomPlayerId(active);
   sync.niuPending=type;
-  if(type!=='crown') render();
+  render();
   try{
     const result=await withNetworkTimeout(runTransaction(db,async transaction=>{
       const room=(await transaction.get(ref)).data();
       if(!room||!roomIsActive(room)) throw new Error('房間已關閉或逾期');
       const owner=room.ownerDeviceId===deviceId;
       const current=room.niuniu;
-      if(type==='crown'){
+      if(type==='start'){
         if(!owner||current) return;
+        if(['arrange','reveal'].includes(room.thirteen?.stage)) throw new Error('請先完成或取消十三支牌局');
         const players=(await getDocs(query(playersRef(code),orderBy('order','asc')))).docs
           .map(d=>({id:d.id,...d.data()}));
         const niuniu=newGame(players,room.ownerPlayerId,uid()+Date.now().toString(36));
         const activity=roomActivity();
-        transaction.update(ref,{niuniu,...activity});
+        transaction.update(ref,{niuniu,thirteen:null,...activity});
         return {niuniu,activity};
       }
       if(!current||!expected||current.session!==expected.session||
@@ -932,6 +932,7 @@ async function niuAction(type,params={}){
       if((!current && !expected) || (current && expected && current.session===expected.session &&
         current.round===expected.round && current.stage===expected.stage)){
         Object.assign(sync.room,result.activity,{niuniu:result.niuniu});
+        if(type==='start') sync.room.thirteen=null;
         scheduleScoreRepair(sync);
       }
     }
@@ -1049,6 +1050,17 @@ async function act(a,id){
   try{
     if(a==='home'){ leaveRoom(); render(); }
     if(a==='returnRoom') await returnRoom();
+    if(['startThirteen','resumeThirteen'].includes(a)&&state.room){
+      if(a==='startThirteen'&&!isOwner()) return;
+      location.assign('./thirteen.html?room='+encodeURIComponent(state.room.code)+(a==='startThirteen'?'&open=1':''));
+    }
+    if(a==='startNiuniu'){
+      state.modal=null;
+      if(['arrange','reveal'].includes(state.room?.thirteen?.stage)){
+        return toast('請先完成或取消十三支牌局');
+      }
+      await niuAction('start');
+    }
     if(a==='installApp') await installApp();
     if(a==='shareApp') await shareApp();
     if(a==='createSetup'){
@@ -1541,7 +1553,7 @@ async function clearRoomRecords(){
     const previous=await runTransaction(db,async transaction=>{
       const room=(await transaction.get(ref)).data();
       if(room?.ownerDeviceId!==deviceId || !roomIsActive(room)) throw new Error('只有目前的房主可以清除計分');
-      transaction.update(ref,{scoreGeneration:generation,lastScore:null,niuniu:null,...roomActivity()});
+      transaction.update(ref,{scoreGeneration:generation,lastScore:null,niuniu:null,thirteen:null,...roomActivity()});
       return room.scoreGeneration||'';
     });
     // 切換記分世代後才刪舊紀錄，避免清空時刪到別人剛提交的新分數。
@@ -1602,4 +1614,5 @@ if('serviceWorker' in navigator){
   navigator.serviceWorker.register('./sw.js').catch(e=>console.warn('Service worker registration failed',e));
 }
 setTimeout(()=>{ state.bootReady=true; render(); }, 500);
+
 
