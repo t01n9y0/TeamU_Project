@@ -116,6 +116,18 @@ button:disabled{opacity:.6;cursor:default}
 .niuOverlay .hand.self { background: #204d80; border: 2px solid #9ddcff; box-shadow: 0 0 0 2px #58b8ff44; }
 .niuOverlay .hand.self .tag { background: #d0ecff; color: #123f69; padding: 2px 8px; border-radius: 12px; font-weight: 800; }
 .niuOverlay .hand.banker { border-color: var(--niu-gold); }
+.player-name-line { display:flex; align-items:center; flex-wrap:wrap; gap:5px 8px; }
+.player-name-line > span:first-child { min-width:0; overflow-wrap:anywhere; }
+.online-badge {
+  display:inline-flex; align-items:center; gap:4px; padding:3px 6px;
+  color:#9fffd2; background:#092a23; border:1px solid #39df98;
+  box-shadow:0 0 7px #33ef9870,inset 0 0 6px #24eb8c38;
+  border-radius:999px; font-size:11px; font-weight:750; line-height:1; letter-spacing:.025em;
+}
+.online-badge::before {
+  content:""; width:5px; height:5px; border-radius:50%; background:#70ffb7; box-shadow:0 0 5px #70ffb7;
+}
+.online-badge[hidden] { display:none; }
 .niuOverlay .handtype { color: var(--niu-gold); font-weight: 700; }
 .niuOverlay .handResult {
   display: flex;

@@ -1,6 +1,7 @@
-const CACHE_NAME = 'scorezero-beta20';
-const FILES = ['./','./index.html','./style.css?v=beta18','./app.js?v=beta20','./niuniu.js?v=beta18','./manifest.json?v=beta18','./icon.png','./icon.png?v=beta18','./tribute.webp?v=2','./poker-portrait.webp',
-  './firebase-config.mjs?v=beta20','./score-totals.mjs?v=beta20','./thirteen.html','./thirteen-ui.mjs?v=beta20','./thirteen-transport.mjs?v=beta20','./thirteen-engine.mjs?v=beta20','./thirteen.css?v=beta20'];
+const CACHE_NAME = 'scorezero-beta21';
+const FILES = ['./','./index.html','./style.css?v=beta21','./app.js?v=beta21','./niuniu.js?v=beta21','./manifest.json?v=beta18','./icon.png','./icon.png?v=beta18','./tribute.webp?v=2','./poker-portrait.webp',
+  './firebase-config.mjs?v=beta21','./score-totals.mjs?v=beta21','./score-preferences.mjs?v=beta21','./room-presence.mjs?v=beta21',
+  './thirteen.html','./thirteen-ui.mjs?v=beta21','./thirteen-transport.mjs?v=beta21','./thirteen-engine.mjs?v=beta21','./thirteen.css?v=beta21'];
 self.addEventListener('install', e => {
   self.skipWaiting();
   e.waitUntil(caches.open(CACHE_NAME).then(c => c.addAll(FILES)));

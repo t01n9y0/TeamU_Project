@@ -1,7 +1,8 @@
 import {initializeApp} from 'https://www.gstatic.com/firebasejs/12.0.0/firebase-app.js';
 import {collection,doc,getDoc,getDocFromServer,getDocsFromServer,getFirestore,onSnapshot,runTransaction} from 'https://www.gstatic.com/firebasejs/12.0.0/firebase-firestore.js';
-import {firebaseConfig} from './firebase-config.mjs?v=beta20';
-import {calculateRoomScores} from './score-totals.mjs?v=beta20';
+import {firebaseConfig} from './firebase-config.mjs?v=beta21';
+import {calculateRoomScores} from './score-totals.mjs?v=beta21';
+import {startPresence} from './room-presence.mjs?v=beta21';
 
 const db=getFirestore(initializeApp(firebaseConfig));
 const asHex=bytes=>Array.from(bytes,number=>number.toString(16).padStart(2,'0')).join('');
@@ -20,7 +21,7 @@ export function createTransport(code){
   const ref=doc(db,'rooms',code);
   const seats=collection(ref,'players');
   const lobby='./?room='+encodeURIComponent(code);
-  let identity;
+  let identity,presence;
   async function connect(){
     const device=localStorage.getItem('scorezero_device_id_beta12');
     const room=(await getDoc(ref)).data();
@@ -40,6 +41,8 @@ export function createTransport(code){
       }
       if(seat.thirteenProof?.hash!==hash) transaction.update(player,{thirteenProof:{device,hash}});
     });
+    presence??=startPresence(()=>player,device);
+    void presence.ping();
     return {code,actor,proof};
   }
   async function send(input){
@@ -61,6 +64,7 @@ export function createTransport(code){
   }
   function watch(onChange){
     let revision;
+    let rosterShape;
     let scheduled;
     let sawTable=false;
     let retryRoom,retrySeats;
@@ -77,7 +81,13 @@ export function createTransport(code){
       }
       if(revision!==marker?.revision){revision=marker?.revision;schedule();}
     },()=>{retryRoom=setTimeout(watchRoom,4000);});
-    const watchSeats=()=>onSnapshot(seats,schedule,()=>{retrySeats=setTimeout(watchSeats,4000);});
+    const watchSeats=()=>onSnapshot(seats,snapshot=>{
+      const shape=JSON.stringify(snapshot.docs.map(player=>{
+        const {presence,...seat}=player.data();
+        return [player.id,seat];
+      }));
+      if(shape!==rosterShape){rosterShape=shape;schedule();}
+    },()=>{retrySeats=setTimeout(watchSeats,4000);});
     watchRoom();
     watchSeats();
     window.addEventListener('online',schedule);

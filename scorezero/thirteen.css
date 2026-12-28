@@ -33,17 +33,30 @@ button, a, summary, label:has(input[type=checkbox]) { -webkit-tap-highlight-colo
   margin-bottom: 21px;
   border-bottom: 1px solid var(--border);
 }
-.bar-actions,.round-heading { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; }
+.bar-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; }
 .bar-actions { justify-content: flex-end; }
 .button.close-round { color: #ffd2d9; border-color: #8c5661; background: #35262e; }
-.arrange-clock { font-weight: 720; }
-.arrange-clock.urgent { color: #ffd2d9; border-color: #ad6876; background: #3a2630; }
+.arrange-timer-bar {
+  position: sticky; top: max(6px,env(safe-area-inset-top)); z-index: 5;
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  padding: 8px 14px; margin-bottom: 10px; border: 1px solid #6f8f76; border-radius: 11px;
+  background: #16342f; color: #e0efe5; box-shadow: 0 5px 14px #07131180;
+  font-size: 14px; font-weight: 700;
+}
+.arrange-timer-bar strong { font-size: 17px; color: #bff2c6; font-variant-numeric: tabular-nums; }
+.arrange-timer-bar.urgent { border-color: #ad6876; background: #3a2630; animation: timer-alert .45s ease-out; }
+.arrange-timer-bar.urgent strong { color: #ffd2d9; }
+@keyframes timer-alert {
+  from { box-shadow: 0 0 0 4px #f877a054; }
+  to { box-shadow: 0 5px 14px #07131180; }
+}
 .score-dialog {
   width: min(440px,calc(100% - 24px)); max-height: min(78dvh,650px); overflow: auto;
   color: inherit; background: var(--surface); border: 1px solid var(--border);
   border-radius: var(--radius); padding: 16px; box-shadow: var(--shadow); overscroll-behavior: contain;
 }
 .score-dialog::backdrop { background: #071415c7; }
+.score-dialog[open] { animation: details-enter .22s ease-out; }
 #scoreDialogBody { margin-top: 14px; }
 h1, h2, h3, h4, p { margin: 0; }
 h1 { font-size: clamp(37px, 8vw, 60px); line-height: 1.15; margin: 4px 0 7px; font-weight: 850; }

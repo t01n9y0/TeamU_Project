@@ -1,15 +1,17 @@
 import { initializeApp } from 'https://www.gstatic.com/firebasejs/12.0.0/firebase-app.js';
 import { FieldPath, getFirestore, doc, getDoc, getDocFromServer, getDocs, getDocsFromServer, collection, onSnapshot, serverTimestamp, query, orderBy, writeBatch, runTransaction } from 'https://www.gstatic.com/firebasejs/12.0.0/firebase-firestore.js';
 
-import { newGame, playGame, revealCards, gameView } from './niuniu.js?v=beta18';
+import { newGame, playGame, revealCards, gameView } from './niuniu.js?v=beta21';
 
-import { firebaseConfig } from './firebase-config.mjs?v=beta20';
-import { calculateRoomScores as calcScores } from './score-totals.mjs?v=beta20';
+import { firebaseConfig } from './firebase-config.mjs?v=beta21';
+import { calculateRoomScores as calcScores } from './score-totals.mjs?v=beta21';
+import { readPreferences, rememberPreferences } from './score-preferences.mjs?v=beta21';
+import { presenceUntil, startPresence } from './room-presence.mjs?v=beta21';
 
 const app = initializeApp(firebaseConfig);
 const db = getFirestore(app);
-const VERSION = 'ScoreZero beta20';
-const ROOM_VERSIONS = [VERSION, 'ScoreZero beta19', 'ScoreZero beta18', 'ScoreZero beta17', 'ScoreZero beta16', 'ScoreZero beta15', 'ScoreZero beta14', 'ScoreZero beta13', 'ScoreZero beta12'];
+const VERSION = 'ScoreZero beta21';
+const ROOM_VERSIONS = [VERSION, 'ScoreZero beta20', 'ScoreZero beta19', 'ScoreZero beta18', 'ScoreZero beta17', 'ScoreZero beta16', 'ScoreZero beta15', 'ScoreZero beta14', 'ScoreZero beta13', 'ScoreZero beta12'];
 const DEVICE_KEY = 'scorezero_device_id_beta12';
 const LAST_ROOM_KEY = 'scorezero_last_room_beta12';
 const LAST_NICKNAME_KEY = 'scorezero_last_nickname';
@@ -20,6 +22,8 @@ const DUPLICATE_SCORE_MS = 5000;
 const NETWORK_TIMEOUT_MS = 8000;
 const $ = s => document.querySelector(s);
 const $$ = s => [...document.querySelectorAll(s)];
+const reduceMotion=window.matchMedia('(prefers-reduced-motion: reduce)');
+const displayPreferences=readPreferences('board');
 const uid = () => Math.random().toString(36).slice(2, 10);
 const deviceId = (() => { let id = localStorage.getItem(DEVICE_KEY); if(!id){ id = uid()+Date.now().toString(36); localStorage.setItem(DEVICE_KEY,id); } return id; })();
 
@@ -38,7 +42,7 @@ let state = {
   joinName:localStorage.getItem(LAST_NICKNAME_KEY)||'',
   quickDraft:{}, quickTouched:{}, pendingRecord:null, recordEdit:null, scoreAnimation:null,
   manageDraft:null, changelogOpen:false, refreshing:false, scoreSending:false,
-  light:false, awake:false, wakeLock:null, busy:false
+  light:displayPreferences.light===true, awake:displayPreferences.awake===true, wakeLock:null, busy:false
 };
 const HUMOR_ROOM_NAMES = ['讓子彈飛一會','報告班長能贏','方丈為人小心眼','我是跟著鄉民進來看熱鬧的','我全都要俱樂部','威龍闖天關廳','五百萬才胡牌局','周星馳電影同好會','看好了世界我們只賭這把','一言不合就開賭','懂的都懂交易所','哭啊這樣也能贏','高手在民間廳','我就爛俱樂部','五樓你怎麼看廳','麥當勞歡樂送點','神功護體不怕輸','賭神高進VIP','看我把你阿嬤賣掉','你終究是要輸的','阿姨我不想努力了','看戲不嫌事大廳','教練我想打牌','真香定律體驗館','國家級邊緣人聚會','發大財研究所','歸剛欸吵架所','我就問你怎麼輸','可憐哪沒牌胡','大人的世界好複雜','男同俱樂部','德撲無限梭哈王','悠閒德州邊緣人','屁↗眼↘派↗對↘','屁↗眼↘派↗對↘','屁↗眼↘派↗對↘','屁↗眼↘派↗對↘','屁↗眼↘派↗對↘','屁↗眼↘派↗對↘','屁↗眼↘派↗對↘','屁↗眼↘派↗對↘'];
 const DEFAULT_QUICK_VALUES = [100,50,10,5,1];
@@ -71,13 +75,25 @@ function clearSubs(){
   clearTimeout(roomSync?.scoreRepairTimer);
   clearTimeout(roomSync?.scoreRetryTimer);
   clearInterval(roomSync?.healthTimer);
+  clearTimeout(roomSync?.presenceTimer);
+  roomSync?.presence?.stop();
   roomSync=null;
+}
+async function updateWakeLock(){
+  if(state.awake&&state.screen==='room'&&'wakeLock' in navigator && (!state.wakeLock||state.wakeLock.released)){
+    const lock=await navigator.wakeLock.request('screen');
+    if(state.awake&&state.screen==='room'&&(!state.wakeLock||state.wakeLock.released)) state.wakeLock=lock;
+    else await lock.release();
+  }else if((!state.awake||state.screen!=='room')&&state.wakeLock){
+    await state.wakeLock.release();
+    state.wakeLock=null;
+  }
 }
 async function setAwake(on){
   state.awake=on;
+  rememberPreferences('board',{awake:on});
   try{
-    if(on && 'wakeLock' in navigator){ state.wakeLock = await navigator.wakeLock.request('screen'); }
-    else if(state.wakeLock){ await state.wakeLock.release(); state.wakeLock=null; }
+    await updateWakeLock();
   }catch(e){ toast('此瀏覽器不支援螢幕常亮'); }
 }
 
@@ -85,9 +101,7 @@ document.addEventListener('visibilitychange', async () => {
   if(document.visibilityState !== 'visible') return;
   void refreshRoom(false,true);
   if(roomSync) scheduleNiuReveals(roomSync);
-  if(state.awake){
-    try{ if('wakeLock' in navigator) state.wakeLock = await navigator.wakeLock.request('screen'); }catch(e){}
-  }
+  void updateWakeLock().catch(()=>{});
 });
 window.addEventListener('online',()=>{
   void refreshRoom(false,true);
@@ -159,7 +173,14 @@ function subscribeRoom(code, initialData={}, initialPlayers=[]){
     ].map(source=>({...source,revision:0,server:false,retryDelay:1000}))
   };
   roomSync=sync;
+  sync.presence=startPresence(()=>{
+    const id=roomPlayerId(room);
+    return id&&room.rawPlayers.some(player=>player.id===id&&player.playerDeviceId===deviceId)?
+      doc(playersRef(code),id):null;
+  },deviceId);
   watchRoom(sync);
+  void sync.presence.ping();
+  void updateWakeLock().catch(()=>{});
   sync.healthTimer=setInterval(()=>{ void checkRoomHealth(sync); },12000);
   localStorage.setItem(LAST_ROOM_KEY,code);
 }
@@ -185,7 +206,7 @@ function watchRoom(sync){
       source.confirmed=confirmed;
       const message=source.apply(sync,snapshot);
       if(message) toast(message,message==='已提交'?'scoreSaved':'');
-      else scheduleRoomRender();
+      else if(message!==false) scheduleRoomRender();
     },error=>{
       if(roomSync!==sync || source.watchToken!==token) return;
       source.unsubscribe=null;
@@ -261,6 +282,11 @@ function applyRoomSnapshot(sync,snapshot){
   const generation=sync.room.scoreGeneration||'';
   const previousGame=sync.room.niuniu;
   Object.assign(sync.room,data);
+  if(!snapshot.metadata.fromCache&&!snapshot.metadata.hasPendingWrites&&data.ownerDeviceId===deviceId&&
+    data.niuniu&&data.niuniu.stage!=='setup'&&
+    (previousGame?.stage==='setup'||JSON.stringify(previousGame?.settings)!==JSON.stringify(data.niuniu.settings))){
+    rememberNiuSettings(data.niuniu);
+  }
   if(sameRevealRound(previousGame,data.niuniu)) sync.room.niuniu=mergeOpenCards(data.niuniu,previousGame);
   if(generation!==(data.scoreGeneration||'')){
     sync.committed.clear();
@@ -274,7 +300,15 @@ function applyRoomSnapshot(sync,snapshot){
 
 function applyPlayerSnapshot(sync,snapshot){
   if(snapshot.metadata.fromCache && sync.room.rawPlayers.length && !snapshot.size) return;
-  sync.room.rawPlayers=snapshot.docs.map(d=>({id:d.id,...d.data()}));
+  const rawPlayers=snapshot.docs.map(d=>({id:d.id,...d.data({serverTimestamps:'previous'})}));
+  const shape=JSON.stringify(rawPlayers.map(({presence,...player})=>player));
+  sync.room.rawPlayers=rawPlayers;
+  void sync.presence.ping();
+  if(sync.playerShape===shape){
+    paintPresence(sync);
+    return false;
+  }
+  sync.playerShape=shape;
   calcScores(sync.room);
   autoFillQuick();
 }
@@ -360,6 +394,35 @@ function leaveRoom(){
     screen:'home',room:null,modal:null,pendingRecord:null,recordEdit:null,scoreAnimation:null,
     manageDraft:null,refreshing:false,scoreSending:false,changelogOpen:false
   });
+  void updateWakeLock().catch(()=>{});
+}
+
+function move(element,keyframes,duration,delay=0){
+  if(!reduceMotion.matches) element?.animate?.(keyframes,{duration,delay,easing:'ease-out',fill:'backwards'});
+}
+
+const appear=[{opacity:.35,transform:'translateY(8px)'},{opacity:1,transform:'translateY(0)'}];
+
+function paintPresence(sync=roomSync){
+  if(!sync||sync!==roomSync) return;
+  clearTimeout(sync.presenceTimer);
+  const now=Date.now();
+  const online=new Map(sync.room.rawPlayers.flatMap(player=>{
+    const until=presenceUntil(player);
+    return until>now?[[player.id,until]]:[];
+  }));
+  const shown=new Set();
+  for(const badge of $$('[data-presence-player]')){
+    const id=badge.dataset.presencePlayer;
+    badge.hidden=!online.has(id);
+    if(!badge.hidden) shown.add(id);
+    if(!badge.hidden&&!sync.onlineSeats?.has(id)){
+      move(badge,[{opacity:0,transform:'scale(.76)'},{opacity:1,transform:'scale(1.13)'},{opacity:1,transform:'scale(1)'}],420);
+      move(badge.closest('.player'),[{backgroundColor:'#27ea8240'},{backgroundColor:'transparent'}],700);
+    }
+  }
+  sync.onlineSeats=shown;
+  if(online.size) sync.presenceTimer=setTimeout(()=>paintPresence(sync),Math.min(...online.values())-now+15);
 }
 
 
@@ -395,6 +458,7 @@ function patchRevealNode(current,next){
     if(current.nodeValue!==next.nodeValue) current.nodeValue=next.nodeValue;
     return;
   }
+  const turn=current.matches('button.playingcard.back')&&next.matches('button.playingcard:not(.back)');
   for(const attr of [...current.attributes]) if(!next.hasAttribute(attr.name)) current.removeAttribute(attr.name);
   for(const attr of next.attributes) if(current.getAttribute(attr.name)!==attr.value) current.setAttribute(attr.name,attr.value);
   const oldChildren=[...current.childNodes], newChildren=[...next.childNodes];
@@ -403,6 +467,7 @@ function patchRevealNode(current,next){
     else current.append(newChildren[i].cloneNode(true));
   }
   for(const old of oldChildren.slice(newChildren.length)) old.remove();
+  if(turn) move(current,[{transform:'perspective(350px) rotateY(-78deg)',opacity:.45},{transform:'none',opacity:1}],290);
 }
 
 function render(){
@@ -410,7 +475,8 @@ function render(){
   if(pressingButton){ renderAfterPress=true; return; }
   const focusedInput=document.activeElement?.closest?.('#app input[id]');
   const selection=focusedInput && [focusedInput.id,focusedInput.selectionStart,focusedInput.selectionEnd];
-  const sheetScroll=$('.modal')?.dataset.modal===state.modal ? $('.sheet')?.scrollTop : 0;
+  const oldModal=$('.modal')?.dataset.modal;
+  const sheetScroll=oldModal===state.modal ? $('.sheet')?.scrollTop : 0;
   const game=state.screen==='room' ? displayedNiuGame(roomSync) : null;
   const oldOverlay=$('.niuOverlay');
   const keepOverlay=!!game && oldOverlay?.dataset.niuSession===game.session && oldOverlay?.dataset.niuStage===game.stage;
@@ -434,6 +500,12 @@ function render(){
   }else appRoot.innerHTML=html;
   const modal=$('.modal');
   if(modal) modal.dataset.modal=state.modal;
+  if(modal&&oldModal!==state.modal) move(modal.querySelector('.sheet'),appear,240);
+  if(game&&!keepOverlay){
+    move($('.niuOverlay .dialog'),appear,240);
+    if(game.stage==='reveal') $$('.niuOverlay .playingcard').forEach((card,index)=>
+      move(card,appear,245,Math.min(index,12)*17));
+  }
   bind();
   bindEntranceArtwork();
   $$('[data-niu-action]').forEach(button=>button.onclick=()=>niuAction(button.dataset.niuAction));
@@ -445,6 +517,7 @@ function render(){
   }
   if(sheetScroll && $('.sheet')) $('.sheet').scrollTop=sheetScroll;
   animateScores();
+  paintPresence();
 }
 function loadingView(text){ return `<div class="loadingLayer"><div class="loadingBox"><div class="loaderText">LOADING...</div><div class="loaderBar"><span></span></div><div class="loadingSub">${esc(text)}</div></div></div>`; }
 function setLoading(text){ state.loading=text||''; render(); }
@@ -511,6 +584,7 @@ function bindEntranceArtwork(){
 }
 
 const RELEASES = [
+  ['beta21','記住三種玩法的上次設定。計分頁顯示玩家在線狀態，十三支倒數固定於頂部，並新增入桌與亮牌動畫。'],
   ['beta20','修正十三支中墩與尾墩的彩金三條，新增排牌倒數與查分，並改進建議排牌。'],
   ['beta19','房主連點皇冠六下可選十三支或妞妞。十三支可設定每注點數，結算自動計入記分板。'],
   ['beta18','改善多裝置計分同步、斷線自動恢復、妞妞開牌及失敗重送。'],
@@ -533,7 +607,7 @@ const views = {
     return `<div class="topbar"><div><button class="roomTitleBtn" ${isOwner()?'data-act="editRoomName" title="點擊修改房名"':''}>${esc(r.name||'記分房')}${isOwner()?' <span>✏️</span>':''}</button><div class="sub">房號 ${r.code}　${ownerBadge}</div></div><div class="topbarActions"><button class="small reloadRoom" data-act="refreshRoom" ${state.refreshing?'disabled':''}>${state.refreshing?'載入中…':'重新載入'}</button><button class="small roomLobby" data-act="home">返回大廳</button></div></div>
     ${invited?'<div class="card ownerInvite"><span>房主邀請你接任</span><button class="small" data-act="acceptOwner">接任房主</button></div>':''}
     ${r.thirteen?`<div class="card ownerInvite"><span>十三支牌桌</span><button class="small" data-act="resumeThirteen">${r.thirteen.stage==='done'?'查看十三支結算':'進入十三支'}</button></div>`:''}
-    <div class="card scoreCard"><div class="scoreHead"><div class="scoreTitleLine"><h3>目前分數</h3><div class="scoreSumMini ${sum===0?'sumGood':'sumBad'}">總和 <span data-score-value="sum">${fmt(sum)}</span></div></div><span class="pill">${r.players.length} 位玩家</span></div>${[...r.players].sort((a,b)=>b.score-a.score).map(p=>`<div class="player"><div class="pname">${esc(p.name)}<div class="sub">起始 ${p.startScore||0}</div></div><div class="pscore ${scoreClass(p.score)}" data-score-value="${esc(p.id)}">${fmt(p.score)}</div></div>`).join('')}</div>
+    <div class="card scoreCard"><div class="scoreHead"><div class="scoreTitleLine"><h3>目前分數</h3><div class="scoreSumMini ${sum===0?'sumGood':'sumBad'}">總和 <span data-score-value="sum">${fmt(sum)}</span></div></div><span class="pill">${r.players.length} 位玩家</span></div>${[...r.players].sort((a,b)=>b.score-a.score).map(p=>`<div class="player"><div class="pname"><div class="player-name-line"><span>${esc(p.name)}</span><span class="online-badge" data-presence-player="${esc(p.id)}" aria-label="在線" hidden>online</span></div><div class="sub">起始 ${p.startScore||0}</div></div><div class="pscore ${scoreClass(p.score)}" data-score-value="${esc(p.id)}">${fmt(p.score)}</div></div>`).join('')}</div>
     <div class="card"><div class="quickHead"><h3>快速計分</h3>${isOwner()?`<button class="secondary small" data-act="toggleAutoBalance" aria-pressed="${autoBalanceOn()}">自動計算：${autoBalanceOn()?'開啟':'關閉'}</button>`:''}</div><div class="quickRows">${r.players.map(p=>quickRow(p)).join('')}</div><button style="width:100%" data-act="submitQuick">提交</button><button style="width:100%;margin-top:8px" class="secondary" data-act="clearQuick">清空快速計分</button></div>
     <div class="card bottomActions"><button class="secondary" data-act="openPlayers">玩家</button><button class="secondary" data-act="openHistory">紀錄</button><button class="secondary" data-act="toggleAwake">${state.awake?'關閉常亮':'螢幕常亮'}</button><button class="secondary" data-act="toggleLight">${state.light?'關燈':'開燈'}</button>${isOwner()?'<button class="danger" data-act="clearRoomRecords">清除本局</button><button class="danger" data-act="closeRoom">關閉房間</button>':''}</div>`;
   }
@@ -738,7 +812,7 @@ function bind(){
       bindJoinFields();
     }
   };
-  const rn=$('#roomName'); if(rn) rn.oninput=()=>{ state.createRoomName=rn.value; };
+  const rn=$('#roomName'); if(rn) rn.oninput=()=>{ state.createRoomName=rn.value; state.createNameSaved=true; };
   $$('.cname').forEach(input=>input.oninput=()=>{ state.createNames[Number(input.dataset.createName)]=input.value; });
   const start=$('#start'); if(start) start.oninput=()=>{ state.createStart=start.value; };
   const zero=$('#zero'); if(zero) zero.onchange=()=>{ state.createZero=zero.checked; };
@@ -753,6 +827,11 @@ function roomPlayerId(room){
   const nickname=localStorage.getItem(LAST_NICKNAME_KEY);
   const id=localStorage.getItem(niuSeatKey(room.code))||localStorage.getItem(playerKey(room.code,nickname));
   return id===room.ownerPlayerId ? null : id;
+}
+
+function rememberNiuSettings(game){
+  const {settings,players}=game;
+  rememberPreferences('niuniu',{...settings,fixedBankerName:players.find(player=>player.id===settings.fixedBanker)?.name??''});
 }
 
 function sameRevealRound(a,b){
@@ -884,7 +963,7 @@ async function niuAction(type,params={}){
         if(['arrange','reveal'].includes(room.thirteen?.stage)) throw new Error('請先完成或取消十三支牌局');
         const players=(await getDocs(query(playersRef(code),orderBy('order','asc')))).docs
           .map(d=>({id:d.id,...d.data()}));
-        const niuniu=newGame(players,room.ownerPlayerId,uid()+Date.now().toString(36));
+        const niuniu=newGame(players,room.ownerPlayerId,uid()+Date.now().toString(36),readPreferences('niuniu'));
         const activity=roomActivity();
         transaction.update(ref,{niuniu,thirteen:null,...activity});
         return {niuniu,activity};
@@ -919,6 +998,7 @@ async function niuAction(type,params={}){
       transaction.update(ref,{niuniu,...activity});
       return {niuniu,activity};
     },{maxAttempts:3}),'妞妞同步逾時，請稍後再試');
+    if(result?.niuniu&&['configure','nextRound'].includes(type)) rememberNiuSettings(result.niuniu);
     if(result && roomSync===sync){
       const current=sync.room.niuniu;
       if((!current && !expected) || (current && expected && current.session===expected.session &&
@@ -1056,7 +1136,13 @@ async function act(a,id){
     if(a==='installApp') await installApp();
     if(a==='shareApp') await shareApp();
     if(a==='createSetup'){
-      Object.assign(state,{modal:'create',createCount:DEFAULT_PLAYER_COUNT,createRoomName:randomRoomName(),createNames:rememberedPlayerNames(),createStart:'0',createZero:true});
+      const saved=readPreferences('board');
+      const names=rememberedPlayerNames();
+      const previousCount=saved.count??names.length;
+      const count=Number.isInteger(previousCount)&&previousCount>=1&&previousCount<=20?previousCount:DEFAULT_PLAYER_COUNT;
+      Object.assign(state,{modal:'create',createCount:count,createRoomName:saved.roomName||randomRoomName(),
+        createNameSaved:Boolean(saved.roomName),createNames:names,
+        createStart:String(saved.start??0),createZero:saved.zeroCheck!==false});
       render();
     }
     if(a==='joinSetup'){
@@ -1067,7 +1153,7 @@ async function act(a,id){
     if(a==='closeModal'){ state.modal=null; state.pendingRecord=null; state.recordEdit=null; state.manageDraft=null; render(); }
     if(a==='decCount'){ state.createCount=Math.max(1,Number(state.createCount||1)-1); render(); }
     if(a==='incCount'){ state.createCount=Math.min(20,Number(state.createCount||1)+1); render(); }
-    if(a==='toggleLight'){ state.light=!state.light; render(); }
+    if(a==='toggleLight'){ state.light=!state.light; rememberPreferences('board',{light:state.light}); render(); }
     if(a==='toggleAwake'){ await setAwake(!state.awake); render(); }
     if(a==='clearQuick'){ state.quickDraft={}; state.quickTouched={}; render(); }
     if(a==='openPlayers'){
@@ -1176,10 +1262,12 @@ async function createRoom(){
     setLoading('建立房間中');
     const ownerPlayerId = uid();
     const createdAtMs=Date.now();
+    const saved=readPreferences('board');
     const room={
       name:state.createRoomName.trim()||randomRoomName(), version:VERSION,
       zeroCheck:state.createZero, ownerDeviceId:deviceId, ownerPlayerId, ownerName:names[0],
-      defaultStart:start, quickValues:DEFAULT_QUICK_VALUES, autoBalance:true, closed:false,
+      defaultStart:start, quickValues:Array.isArray(saved.quickValues)?sortQuickValues(saved.quickValues):DEFAULT_QUICK_VALUES,
+      autoBalance:saved.autoBalance!==false, closed:false,
       createdAt:serverTimestamp(), createdAtMs, ...roomActivity()
     };
     const players=names.map((name,order)=>({
@@ -1188,6 +1276,7 @@ async function createRoom(){
       joinedAt:serverTimestamp(), joinedAtMs:createdAtMs+order
     }));
     const created=await saveNewRoom(room,players);
+    rememberPreferences('board',{count:names.length,start,zeroCheck:room.zeroCheck,roomName:state.createNameSaved?state.createRoomName.trim():''});
     localStorage.setItem(LAST_NICKNAME_KEY,names[0]);
     localStorage.setItem(LAST_PLAYER_NAMES_KEY,JSON.stringify(names));
     state.joinName=names[0];
@@ -1442,6 +1531,7 @@ async function saveQuickSettings(){
     }
     transaction.update(ref,{quickValues:sorted,...roomActivity()});
   });
+  rememberPreferences('board',{quickValues:sorted});
   if(state.room!==active) return;
   if(state.manageDraft) state.manageDraft.quick=sorted.map(String);
   toast('快速鍵已儲存');
@@ -1509,12 +1599,15 @@ async function cancelOwnerTransfer(){
 async function toggleAutoBalance(){
   if(!isOwner()) return toast('只有房主可以切換自動計算');
   const ref=roomRef(state.room.code);
-  await runTransaction(db,async transaction=>{
+  const autoBalance=await runTransaction(db,async transaction=>{
     const snap=await transaction.get(ref);
     const room=snap.data();
     if(room?.ownerDeviceId!==deviceId || !roomIsActive(room)) throw new Error('只有目前的房主可以切換自動計算');
-    transaction.update(ref,{autoBalance:snap.data().autoBalance===false,...roomActivity()});
+    const next=room.autoBalance===false;
+    transaction.update(ref,{autoBalance:next,...roomActivity()});
+    return next;
   });
+  rememberPreferences('board',{autoBalance});
 }
 
 async function removePlayer(id){

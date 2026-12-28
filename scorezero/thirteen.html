@@ -6,7 +6,7 @@
   <meta name="theme-color" content="#0b171a">
   <title>ScoreZero 十三支</title>
   <link rel="icon" href="icon.png">
-  <link rel="stylesheet" href="thirteen.css?v=beta20">
+  <link rel="stylesheet" href="thirteen.css?v=beta21">
 </head>
 <body>
   <main class="shell">
@@ -18,6 +18,9 @@
         <a class="button secondary" id="return" href="./">回到 ScoreZero</a>
       </div>
     </header>
+    <div class="arrange-timer-bar" id="arrangeTimerBar" hidden>
+      <span>排牌時間</span><strong id="arrangeClock" role="timer"></strong>
+    </div>
     <section id="table" aria-label="遊戲桌"><p class="muted">正在讀取房間…</p></section>
     <dialog class="score-dialog" id="scoreDialog" aria-labelledby="scoreDialogTitle">
       <div class="row"><h2 id="scoreDialogTitle">ScoreZero 目前分數</h2>
@@ -27,6 +30,6 @@
     </dialog>
     <p class="message" id="message" role="status" aria-live="polite"></p>
   </main>
-  <script type="module" src="thirteen-ui.mjs?v=beta20"></script>
+  <script type="module" src="thirteen-ui.mjs?v=beta21"></script>
 </body>
 </html>

@@ -38,18 +38,35 @@ function beatsBanker(hand,bankerHand){
   return hand.rank===bankerHand.rank ? hand.high>bankerHand.high : hand.rank>bankerHand.rank;
 }
 
-export function newGame(players,ownerId,session){
+export function newGame(players,ownerId,session,remembered={}){
   if(players.length<2 || players.length>10) throw new Error('妞妞需 2 至 10 位玩家');
   if(!players.some(p=>p.id===ownerId)) throw new Error('房主資料尚未載入');
+  const matchingBanker=players.find(player=>player.id===remembered.fixedBanker)||
+    players.find(player=>player.name===remembered.fixedBankerName);
+  const settings={
+    bankerMode:remembered.bankerMode??defaultRules.bankerMode,
+    fixedBanker:matchingBanker?.id??ownerId,
+    base:remembered.base??defaultRules.base,
+    lowMax:remembered.lowMax??defaultRules.lowMax,
+    deckMode:remembered.deckMode??defaultRules.deckMode,
+    special:Object.fromEntries(Object.entries(defaultRules.special).map(([key,enabled])=>
+      [key,typeof remembered.special?.[key]==='boolean'?remembered.special[key]:enabled])),
+    multipliers:{...defaultRules.multipliers,...remembered.multipliers}
+  };
   return {
     players:players.map(({id,name})=>({id,name})),
     session, stage:'setup', banker:ownerId, round:0, deck:[], hands:{},
-    settings:{...defaultRules,fixedBanker:ownerId}, settled:null
+    settings:validSettings(settings,players)?settings:{...defaultRules,fixedBanker:ownerId}, settled:null
   };
 }
 
 const whole=(value,min,max)=>Number.isInteger(value)&&value>=min&&value<=max;
 const everyHandOpen=game=>game.players.every(p=>game.hands[p.id]?.revealed.every(Boolean));
+function validSettings(settings,players){
+  return ['fixed','rotate'].includes(settings.bankerMode)&&['new','shoe'].includes(settings.deckMode)&&
+    players.some(player=>player.id===settings.fixedBanker)&&whole(settings.base,1,100000)&&
+    whole(settings.lowMax,0,8)&&Object.keys(defaultRules.multipliers).every(key=>whole(settings.multipliers?.[key],1,100));
+}
 
 export function revealCards(game,actions,actor){
   const banker=Boolean(actor && game.banker===actor);
@@ -87,11 +104,7 @@ export function playGame(current,action,{actor,owner,scores}){
 
   if(type==='configure'&&owner&&stage==='setup'){
     const next=action.settings;
-    if(!['fixed','rotate'].includes(next.bankerMode)||
-      !['new','shoe'].includes(next.deckMode)||
-      !game.players.some(p=>p.id===next.fixedBanker)||
-      !whole(next.base,1,100000)||!whole(next.lowMax,0,8)||
-      !Object.keys(settings.multipliers).every(key=>whole(next.multipliers[key],1,100))){
+    if(!validSettings(next,game.players)){
       throw new Error('請檢查莊家、底注與倍率設定');
     }
     game.settings=next;

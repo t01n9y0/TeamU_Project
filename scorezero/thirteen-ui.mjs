@@ -1,5 +1,6 @@
-import {AUTO_LOCK_GRACE_MS,BONUS,CURRENT_SCORING,DEFAULT_ARRANGE_SECONDS,MAX_DECKS,MIDDLE_TYPES,MIN_HAND_SIZE,PILES,RANKS,SIZES,SUITS,bonusLabel,checkLayout,deckCapacity,decksNeeded,defaultBonuses,evaluate,handLabel,minimumDeck,suggest} from './thirteen-engine.mjs?v=beta20';
-import {createTransport} from './thirteen-transport.mjs?v=beta20';
+import {AUTO_LOCK_GRACE_MS,BONUS,CURRENT_SCORING,DEFAULT_ARRANGE_SECONDS,MAX_DECKS,MIDDLE_TYPES,MIN_HAND_SIZE,PILES,RANKS,SIZES,SUITS,bonusLabel,checkLayout,deckCapacity,decksNeeded,defaultBonuses,evaluate,handLabel,minimumDeck,suggest} from './thirteen-engine.mjs?v=beta21';
+import {createTransport} from './thirteen-transport.mjs?v=beta21';
+import {readPreferences,rememberPreferences} from './score-preferences.mjs?v=beta21';
 
 const $=selector=>document.querySelector(selector);
 const table=$('#table');
@@ -57,18 +58,23 @@ function cardHTML(card,active=false,jackpot=false){
 }
 
 function initSettings(game){
-  const players=game?model.tablePlayers.filter(player=>game.players.some(previous=>previous.id===player.id)):
-    model.tablePlayers.slice(0,4);
+  const saved=readPreferences('thirteen');
+  const previous=game?.players??(Array.isArray(saved.seats)?saved.seats:[]);
+  const matching=model.tablePlayers.filter(player=>previous.some(seat=>seat&&
+    (game||saved.roomCode===model.code ? seat.id===player.id : seat.name===player.name)));
+  const players=game||matching.length>=2?matching:model.tablePlayers.slice(0,4);
+  const rules=game?.rules??saved.rules??{};
+  const deckMode=rules.deckMode==='custom'&&Number.isInteger(rules.deckCount)&&rules.deckCount>=1&&rules.deckCount<=MAX_DECKS?'custom':'auto';
   settings={
     players:new Set(players.map(player=>player.id)),
-    retainJackpot:game?.rules.retainJackpot??true,
-    pointsPerUnit:game?.rules.pointsPerUnit??1,
-    arrangeSeconds:game?.rules.arrangeSeconds??DEFAULT_ARRANGE_SECONDS,
-    deckMode:game?.rules.deckMode??'auto',
-    deckCount:game?.rules.deckMode==='custom'?game.rules.deckCount:null,
-    supplementalSuits:new Set(game?.rules.supplementalSuits),
-    middleMode:game?.rules.middleMode??'double',middleExtra:game?.rules.middleExtra??0,
-    middleScores:{...game?.rules.middleScores},bonuses:{...defaultBonuses,...game?.rules.bonuses},fillBots:game?.fillBots??true
+    retainJackpot:rules.retainJackpot??true,
+    pointsPerUnit:rules.pointsPerUnit??1,
+    arrangeSeconds:rules.arrangeSeconds??DEFAULT_ARRANGE_SECONDS,
+    deckMode,
+    deckCount:deckMode==='custom'?rules.deckCount:null,
+    supplementalSuits:new Set(Array.isArray(rules.supplementalSuits)?rules.supplementalSuits:[]),
+    middleMode:rules.middleMode??'double',middleExtra:rules.middleExtra??0,
+    middleScores:{...rules.middleScores},bonuses:{...defaultBonuses,...rules.bonuses},fillBots:game?.fillBots??saved.fillBots??true
   };
 }
 
@@ -105,13 +111,15 @@ function remainingTime(game){
 
 function updateClock(){
   const game=model?.game;
-  if(game?.stage!=='arrange'||!game.arrangeEndsAt) return;
+  const timerBar=$('#arrangeTimerBar');
+  const visible=game?.stage==='arrange'&&Boolean(game.arrangeEndsAt);
+  timerBar.hidden=!visible;
+  if(!visible) return;
   const remaining=remainingTime(game);
   const countdown=$('#arrangeClock');
-  if(countdown){
-    countdown.textContent=remaining>0?`剩 ${Math.ceil(remaining/1000)} 秒`:'時間到';
-    countdown.classList.toggle('urgent',remaining<=5000);
-  }
+  const text=remaining>0?`剩 ${Math.ceil(remaining/1000)} 秒`:'時間到';
+  if(countdown.textContent!==text) countdown.textContent=text;
+  timerBar.classList.toggle('urgent',remaining<=5000);
   if(remaining>0||busy||Date.now()<nextAutoAttempt) return;
   const type=remaining<=-AUTO_LOCK_GRACE_MS?'expire':game.me&&!game.piles?'autoLock':null;
   if(!type) return;
@@ -135,6 +143,7 @@ function animateUpdate(before,game){
   if(game.id!==before?.id){
     animateElements(table.querySelectorAll('.round-panel .playing'),turnCard,330);
     animateElements(table.querySelectorAll('.hand-rack .playing'),slideIn,270,24);
+    animateElements(document.querySelectorAll('#arrangeTimerBar:not([hidden])'),slideIn,220);
   }else if(game.stage==='reveal'){
     if(game.revealPile!==before.revealPile||before.stage!=='reveal'){
       animateElements(table.querySelectorAll('.reveal-progress [aria-current]'),slideIn,230);
@@ -448,8 +457,7 @@ function render(){
   }else{
     const {deckCount,supplementalSuits,extraSuits,retainJackpot,handSize}=game.rules;
     const deckDescription=deckCount?`${describeDeck(deckCount,supplementalSuits??[])} · ${SUITS.length} 種花色`:`${SUITS.length+(extraSuits??0)} 種花色`;
-    const jackpot=`<div class="panel row round-panel"><div><div class="round-heading"><h2>第 ${game.number} 局</h2>
-      ${game.stage==='arrange'&&game.arrangeEndsAt?'<span class="count-pill arrange-clock" id="arrangeClock" role="timer"></span>':''}</div>
+    const jackpot=`<div class="panel row round-panel"><div><h2>第 ${game.number} 局</h2>
       <p class="small round-deck">${deckDescription}${handSize?` · 每人 ${handSize} 張`:''} · 每注 ${game.rules.pointsPerUnit??1} 點</p>
       <p class="small muted">彩金點數 ${RANKS[game.jackpot.rank]} · ${retainJackpot?'彩金牌放回':'彩金牌移出'}</p></div>
       ${cardHTML(game.jackpot,false,true)}</div>`;
@@ -486,6 +494,10 @@ async function send(type,fields={}){
   try{
     const input={type,round:model.game?.id,pile:model.game?.revealPile,...fields};
     const data=await transport.send(input);
+    if(type==='deal'&&data.game&&data.game.id!==input.round){
+      const {players,rules,fillBots}=data.game;
+      rememberPreferences('thirteen',{roomCode:data.code,seats:players.map(({id,name})=>({id,name})),rules,fillBots});
+    }
     setModel(data);
     notice('');
   }catch(error){notice(error.message);}
