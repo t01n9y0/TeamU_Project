@@ -3,12 +3,13 @@ import { FieldPath, getFirestore, doc, getDoc, getDocFromServer, getDocs, getDoc
 
 import { newGame, playGame, revealCards, gameView } from './niuniu.js?v=beta18';
 
-import { firebaseConfig } from './firebase-config.mjs?v=beta19';
+import { firebaseConfig } from './firebase-config.mjs?v=beta20';
+import { calculateRoomScores as calcScores } from './score-totals.mjs?v=beta20';
 
 const app = initializeApp(firebaseConfig);
 const db = getFirestore(app);
-const VERSION = 'ScoreZero beta19';
-const ROOM_VERSIONS = [VERSION, 'ScoreZero beta18', 'ScoreZero beta17', 'ScoreZero beta16', 'ScoreZero beta15', 'ScoreZero beta14', 'ScoreZero beta13', 'ScoreZero beta12'];
+const VERSION = 'ScoreZero beta20';
+const ROOM_VERSIONS = [VERSION, 'ScoreZero beta19', 'ScoreZero beta18', 'ScoreZero beta17', 'ScoreZero beta16', 'ScoreZero beta15', 'ScoreZero beta14', 'ScoreZero beta13', 'ScoreZero beta12'];
 const DEVICE_KEY = 'scorezero_device_id_beta12';
 const LAST_ROOM_KEY = 'scorezero_last_room_beta12';
 const LAST_NICKNAME_KEY = 'scorezero_last_nickname';
@@ -71,16 +72,6 @@ function clearSubs(){
   clearTimeout(roomSync?.scoreRetryTimer);
   clearInterval(roomSync?.healthTimer);
   roomSync=null;
-}
-function sortPlayers(players){ return [...players].sort((a,b)=>(a.order||0)-(b.order||0)); }
-function calcScores(room){
-  const byId = Object.fromEntries(room.rawPlayers.map(p=>{
-    const startScore = (p.startGeneration||'') === (room.startGeneration||'') ? Number(p.startScore||0) : 0;
-    return [p.id,{...p,startScore,score:startScore}];
-  }));
-  room.records = room.allRecords.filter(r=>(r.scoreGeneration||'')===(room.scoreGeneration||''));
-  room.records.forEach(r => (r.items||[]).forEach(it => { if(byId[it.playerId]) byId[it.playerId].score += Number(it.points||0); }));
-  room.players = sortPlayers(Object.values(byId));
 }
 async function setAwake(on){
   state.awake=on;
@@ -520,6 +511,7 @@ function bindEntranceArtwork(){
 }
 
 const RELEASES = [
+  ['beta20','修正十三支中墩與尾墩的彩金三條，新增排牌倒數與查分，並改進建議排牌。'],
   ['beta19','房主連點皇冠六下可選十三支或妞妞。十三支可設定每注點數，結算自動計入記分板。'],
   ['beta18','改善多裝置計分同步、斷線自動恢復、妞妞開牌及失敗重送。'],
   ['beta17','調整玩家管理與房主轉移，重新載入時分數會翻動。改善視窗捲動及妞妞開牌反應。'],

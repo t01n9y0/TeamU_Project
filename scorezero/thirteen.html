@@ -6,17 +6,27 @@
   <meta name="theme-color" content="#0b171a">
   <title>ScoreZero 十三支</title>
   <link rel="icon" href="icon.png">
-  <link rel="stylesheet" href="thirteen.css?v=beta19">
+  <link rel="stylesheet" href="thirteen.css?v=beta20">
 </head>
 <body>
   <main class="shell">
     <header class="bar">
       <div><p class="brand">♠ ScoreZero</p><h1>十三支</h1><p id="room" class="muted"></p></div>
-      <a class="button secondary" id="return" href="./">回到 ScoreZero</a>
+      <div class="bar-actions">
+        <button class="button secondary" id="checkScores" type="button" hidden>查分</button>
+        <button class="button secondary close-round" id="closeRound" type="button" hidden>關閉本局</button>
+        <a class="button secondary" id="return" href="./">回到 ScoreZero</a>
+      </div>
     </header>
     <section id="table" aria-label="遊戲桌"><p class="muted">正在讀取房間…</p></section>
+    <dialog class="score-dialog" id="scoreDialog" aria-labelledby="scoreDialogTitle">
+      <div class="row"><h2 id="scoreDialogTitle">ScoreZero 目前分數</h2>
+        <form method="dialog"><button class="button secondary">關閉</button></form>
+      </div>
+      <div id="scoreDialogBody" aria-live="polite"></div>
+    </dialog>
     <p class="message" id="message" role="status" aria-live="polite"></p>
   </main>
-  <script type="module" src="thirteen-ui.mjs?v=beta19"></script>
+  <script type="module" src="thirteen-ui.mjs?v=beta20"></script>
 </body>
 </html>

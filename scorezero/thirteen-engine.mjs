@@ -2,11 +2,13 @@ export const PILES = ['頭墩', '中墩', '尾墩'];
 export const SIZES = [3, 5, 5];
 export const SUITS = ['♠','♥','♦','♣'];
 export const CARDS_PER_SEAT = 17;
+export const DEFAULT_ARRANGE_SECONDS = 30;
+export const AUTO_LOCK_GRACE_MS = 3000;
 export const CURRENT_SCORING = 'jackpotAlways';
 export const RANKS = ['', '', '2', '3', '4', '5', '6', '7', '8', '9', '10', 'J', 'Q', 'K', 'A'];
 export const BONUS = {
   sweep:['打槍',1], homeRun:['全壘打',3], jackpotFive:['彩金五虎將',6], five:['五虎將',5],
-  jackpotTriple:['彩金衝三',3], jackpotFour:['彩金鐵支',3], jackpotFull:['彩金葫蘆',1],
+  jackpotTriple:['彩金衝三／三條',3], jackpotFour:['彩金鐵支',3], jackpotFull:['彩金葫蘆',1],
   triple:['衝三',1], four:['鐵支',1], straightFlush:['同花順',3]
 };
 export const defaultBonuses = Object.fromEntries(Object.entries(BONUS).map(([id,[,amount]])=>[id,amount]));
@@ -45,6 +47,10 @@ export function rulesFor(input,count){
   if(!Number.isInteger(pointsPerUnit)||pointsPerUnit<1||pointsPerUnit>999999){
     throw new Error('每注點數請填寫 1 到 999999 的整數');
   }
+  const arrangeSeconds=input.arrangeSeconds??DEFAULT_ARRANGE_SECONDS;
+  if(!Number.isInteger(arrangeSeconds)||arrangeSeconds<10||arrangeSeconds>300){
+    throw new Error('排牌秒數請填寫 10 到 300 的整數');
+  }
   const deckMode=input.deckMode??'auto';
   if(!['auto','custom'].includes(deckMode)) throw new Error('請選擇牌組模式');
   const deckCount=deckMode==='auto'?decksNeeded(count,retainJackpot):input.deckCount;
@@ -69,15 +75,15 @@ export function rulesFor(input,count){
   if([middleExtra,...Object.values(bonuses),...Object.values(middleScores)].some(n=>!Number.isInteger(n)||n<0||n>999)){
     throw new Error('注數請填寫 0 到 999 的整數');
   }
-  return {deckMode,deckCount,supplementalSuits:[...supplementalSuits].sort((a,b)=>a-b),handSize,pointsPerUnit,
+  return {deckMode,deckCount,supplementalSuits:[...supplementalSuits].sort((a,b)=>a-b),handSize,pointsPerUnit,arrangeSeconds,
     retainJackpot,scoring:CURRENT_SCORING,middleMode,middleExtra,middleScores,bonuses};
 }
 
 const categories=['散牌','一對','兩對','三條','順子','同花','葫蘆','鐵支','同花順','五虎將'];
 const PAIR_FLUSH=5.5;
 const middleCategories=['high','pair','twoPair','three','straight','flush','full','four','straightFlush','five'];
-export const MIDDLE_TYPES=Object.fromEntries(['jackpotFull','four','jackpotFour','straightFlush','five','jackpotFive']
-  .map(id=>[id,BONUS[id][0]]));
+export const MIDDLE_TYPES=Object.fromEntries(['jackpotTriple','jackpotFull','four','jackpotFour','straightFlush','five','jackpotFive']
+  .map(id=>[id,bonusLabel(id,1)]));
 
 export function evaluate(cards,hasPairFlush=true){
   if(cards.length!==3&&cards.length!==5) throw new Error('牌墩張數不正確');
@@ -129,43 +135,103 @@ export function checkLayout(piles,hand,hasPairFlush=true){
   return {cards,values};
 }
 
-function* choose(cards,count,offset=0,picked=[]){
-  if(!count){ yield picked; return; }
+function* choose(cards,count,offset=0,picked=[],mask=0){
+  if(!count){ yield {cards:picked,mask}; return; }
   for(let at=offset;at<=cards.length-count;at++){
-    yield* choose(cards,count-1,at+1,[...picked,cards[at]]);
+    yield* choose(cards,count-1,at+1,[...picked,cards[at]],mask|(1<<at));
   }
 }
 
-export function suggest(hand,hasPairFlush=true){
-  const ordered=[...hand].sort((a,b)=>a.rank-b.rank||a.suit-b.suit);
-  const cards=ordered.length>MIN_HAND_SIZE?[...ordered.slice(0,SIZES[0]),...ordered.slice(-SIZES[1]-SIZES[2])]:ordered;
-  const tails=[...choose(cards,5)].map(tail=>({tail,value:evaluate(tail,hasPairFlush).value}));
-  tails.sort((a,b)=>compare(b.value,a.value));
-  for(const {tail,value:tailValue} of tails){
-    const remaining=cards.filter(card=>!tail.includes(card));
-    for(const middle of choose(remaining,5)){
-      const middleValue=evaluate(middle,hasPairFlush).value;
-      if(compare(middleValue,tailValue)>0) continue;
-      const front=remaining.filter(card=>!middle.includes(card));
-      if(compare(evaluate(front,hasPairFlush).value,middleValue)<=0) return [front,middle,tail].map(pile=>pile.map(card=>card.id));
+const strengthBands=[
+  [0.04,0.48,0.76,0.86,1],
+  [0.02,0.10,0.27,0.52,0.68,0.82,0.91,0.96,0.98,0.993,1],
+  [0.01,0.05,0.15,0.29,0.43,0.59,0.71,0.82,0.92,0.98,1]
+];
+const suggestionRules={scoring:CURRENT_SCORING,bonuses:defaultBonuses,middleMode:'double',middleExtra:0};
+
+function rankedPile(candidate,pile,value,options){
+  // Interpolate within each rank tier. Head, middle and tail face different hands.
+  const [category]=value;
+  const bands=strengthBands[pile];
+  const low=bands[Math.floor(category)],high=bands[Math.floor(category)+1];
+  const strength=category===PAIR_FLUSH?(low+high)/2:low+(high-low)*(value[1]??0)/15;
+  const jackpot=jackpotBonus(value,options.jackpot);
+  const bonus=jackpot??regularBonus(value,pile);
+  const payout=bonus?awardFor(pile,value,bonus,options.rules)*(jackpot?1:strength):0;
+  const merit=strength+0.45*Math.log(0.27+0.73*strength)+0.45*payout;
+  const order=value.slice(1).reduce((total,rank,index)=>total+rank*15**(4-index),category*2*15**5);
+  return {...candidate,merit,order};
+}
+
+const bestFirst=(a,b)=>b.merit-a.merit||b.order-a.order||a.mask-b.mask;
+
+export function suggest(hand,hasPairFlush=true,{jackpot,rules=suggestionRules}={}){
+  if(hand.length<MIN_HAND_SIZE||hand.length>CARDS_PER_SEAT) throw new Error('無法自動排牌');
+  const cards=[...hand].sort((a,b)=>b.rank-a.rank||a.suit-b.suit||a.id-b.id);
+  const options={jackpot,rules};
+  const heads=[...choose(cards,SIZES[0])].map(candidate=>rankedPile(candidate,0,evaluate(candidate.cards,hasPairFlush).value,options)).sort(bestFirst);
+  const headByMask=new Map(heads.map(head=>[head.mask,head]));
+  const cachedHeads=new Map();
+  const middles=[],tails=[];
+  for(const candidate of choose(cards,SIZES[1])){
+    const value=evaluate(candidate.cards,hasPairFlush).value;
+    middles.push(rankedPile(candidate,1,value,options));
+    tails.push(rankedPile(candidate,2,value,options));
+  }
+  middles.sort(bestFirst);
+  tails.sort(bestFirst);
+  const allCards=(1<<cards.length)-1;
+  let best=null;
+  let bestMerit=-Infinity;
+  for(const tail of tails){
+    if(tail.merit+middles[0].merit+heads[0].merit<=bestMerit) break;
+    for(const middle of middles){
+      const pairMerit=tail.merit+middle.merit;
+      if(pairMerit+heads[0].merit<=bestMerit) break;
+      if((tail.mask&middle.mask)||middle.order>tail.order) continue;
+      const left=allCards^(tail.mask|middle.mask);
+      let available=cachedHeads.get(left);
+      if(!available){
+        available=[];
+        for(let a=left;a;a&=a-1){
+          for(let b=a&(a-1);b;b&=b-1){
+            for(let c=b&(b-1);c;c&=c-1){
+              available.push(headByMask.get((a&-a)|(b&-b)|(c&-c)));
+            }
+          }
+        }
+        available.sort(bestFirst);
+        cachedHeads.set(left,available);
+      }
+      const head=available.find(candidate=>candidate.order<=middle.order);
+      if(head&&pairMerit+head.merit>bestMerit){
+        best=[head,middle,tail];
+        bestMerit=pairMerit+head.merit;
+      }
     }
   }
-  throw new Error('無法自動排牌');
+  if(!best) throw new Error('無法自動排牌');
+  return best.map(pile=>pile.cards.map(card=>card.id));
 }
 
-function jackpotBonus(value,pile,jackpot){
+function jackpotBonus(value,jackpot){
   const [category,rank]=value;
   if(rank!==jackpot) return null;
   if(category===9) return 'jackpotFive';
   if(category===7) return 'jackpotFour';
   if(category===6) return 'jackpotFull';
-  if(category===3&&pile===0) return 'jackpotTriple';
+  if(category===3) return 'jackpotTriple';
   return null;
 }
 
+export function bonusLabel(bonus,pile){
+  if(bonus==='jackpotTriple') return pile===0?'彩金衝三':'彩金三條';
+  return BONUS[bonus]?.[0]??'同花順';
+}
+
 export function handLabel(hand,pile,jackpot){
-  const bonus=jackpotBonus(hand.value,pile,jackpot);
-  return bonus?BONUS[bonus][0]:hand.label;
+  const bonus=jackpotBonus(hand.value,jackpot);
+  return bonus?bonusLabel(bonus,pile):hand.label;
 }
 
 function regularBonus([category],pile){
@@ -193,7 +259,7 @@ function comparePile(index,left,right,layouts,jackpot,rules){
     const awards=[];
     let score=0;
     for(const [id,value] of [[left,a],[right,b]]){
-      const bonus=jackpotBonus(value,index,jackpot.rank)??(winner===id?regularBonus(value,index):null);
+      const bonus=jackpotBonus(value,jackpot.rank)??(winner===id?regularBonus(value,index):null);
       if(!bonus) continue;
       const points=awardFor(index,value,bonus,rules);
       awards.push({id,bonus,points});
@@ -203,7 +269,7 @@ function comparePile(index,left,right,layouts,jackpot,rules){
   }
   if(!order) return {score:0,winner:null,bonus:null};
   const value=order>0?a:b;
-  let bonus=jackpotBonus(value,index,jackpot.rank)??regularBonus(value,index);
+  let bonus=jackpotBonus(value,jackpot.rank)??regularBonus(value,index);
   // Complete rounds saved before the fixed seventeen-card deal under their original scoring.
   if(bonus==='straightFlush'&&rules.deckCount==null&&rules.extraSuits>0) bonus='extraStraightFlush';
   const score=awardFor(index,value,bonus,rules);
@@ -245,7 +311,7 @@ export function dealOptions(input,previous){
   return {players:previous.players.map(player=>player.id),rules:previous.rules,fillBots:previous.fillBots??true};
 }
 
-export function startRound(players,options,{id,number,randomIndex,scoreGeneration='',fillBots=true}){
+export function startRound(players,options,{id,number,randomIndex,scoreGeneration='',fillBots=true,now=Date.now}){
   const rules=rulesFor(options,players.length);
   const deck=deckFor(rules.deckCount,rules.supplementalSuits);
   for(let i=deck.length-1;i>0;i--){
@@ -261,10 +327,11 @@ export function startRound(players,options,{id,number,randomIndex,scoreGeneratio
   }
   const layouts={};
   for(const {id} of players.filter(seat=>seat.bot)){
-    const ids=suggest(hands[id]);
+    const ids=suggest(hands[id],true,{jackpot:jackpot.rank,rules});
     layouts[id]={ids,...checkLayout(ids,hands[id])};
   }
   return {id,number,stage:'arrange',players,rules,jackpot,hands,layouts,fillBots,
+    arrangeEndsAt:now()+rules.arrangeSeconds*1000,
     revealedPiles:PILES.map(()=>[]),scoreGeneration,result:null};
 }
 
@@ -290,7 +357,7 @@ export function viewRound(game,current){
   }));
   return {
     id:game.id,number:game.number,stage:game.stage,rules:game.rules,jackpot:game.jackpot,me:current,fillBots:game.fillBots??true,
-    revealPile:index,
+    revealPile:index,arrangeEndsAt:game.arrangeEndsAt??null,
     players:game.players.map(({id,name,bot})=>({
       id,name,bot,locked:Boolean(game.layouts[id]),revealed:game.stage==='done'||opened[index].includes(id),
       handSize:game.hands[id].length
@@ -307,6 +374,23 @@ export function lockHand(game,seatId,ids){
   if(game.players.every(player=>game.layouts[player.id])) game.stage='reveal';
 }
 
+export function autoLock(game,seatId,piles,now){
+  if(game.stage!=='arrange'||!game.arrangeEndsAt) return false;
+  if(seatId ? now<game.arrangeEndsAt||game.layouts[seatId] : now<game.arrangeEndsAt+AUTO_LOCK_GRACE_MS) return false;
+  const pairFlush=game.rules.scoring===CURRENT_SCORING;
+  for(const id of seatId?[seatId]:game.players.map(player=>player.id)){
+    if(game.layouts[id]) continue;
+    const hand=game.hands[id];
+    if(seatId&&piles){
+      try{
+        lockHand(game,id,piles);
+        continue;
+      }catch{/* An incomplete or invalid draft is arranged automatically. */}
+    }
+    lockHand(game,id,suggest(hand,pairFlush,{jackpot:game.jackpot.rank,rules:game.rules}));
+  }
+  return true;
+}
 export function revealHands(game,seatIds,pile){
   if(game.stage!=='reveal') throw new Error('請等全員鎖牌後再開牌');
   if(seatIds.some(id=>!game.players.some(player=>player.id===id))) throw new Error('找不到該玩家');

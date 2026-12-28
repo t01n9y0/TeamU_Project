@@ -1,5 +1,5 @@
 import {createCipheriv,createDecipheriv,createHash,randomBytes,randomInt,randomUUID} from 'node:crypto';
-import {dealOptions,lockHand,revealHands,settlementFor,startRound,viewRound} from '../scorezero/thirteen-engine.mjs';
+import {autoLock,dealOptions,lockHand,revealHands,settlementFor,startRound,viewRound} from '../scorezero/thirteen-engine.mjs';
 
 class GameError extends Error {
   constructor(message,status=400){super(message);this.status=status;}
@@ -73,7 +73,7 @@ export function createThirteenService({db,firestore,loadKey}){
               .sort((a,b)=>(a.order||0)-(b.order||0)).map(({id,name,playerDeviceId,thirteenProof})=>({
                 id,name,owner:id===room.ownerPlayerId,joined:Boolean(playerDeviceId&&thirteenProof?.device===playerDeviceId)
               }));
-          return {revision:table?.revision??0,roomName:room.name,code,owner,tablePlayers,
+          return {revision:table?.revision??0,roomName:room.name,code,owner,tablePlayers,serverNow:Date.now(),
             game:viewRound(game,game?.players.some(player=>player.id===actor&&!player.bot)?actor:null)};
         };
         if(input.type==='read'){
@@ -134,10 +134,16 @@ export function createThirteenService({db,firestore,loadKey}){
               }
             }else{
               const playing=game.players.some(player=>player.id===actor&&!player.bot);
-              if(!playing&&input.type!=='forceReveal') throw new GameError('此裝置沒有本局席位',403);
+              if(!playing&&!['forceReveal','expire'].includes(input.type)) throw new GameError('此裝置沒有本局席位',403);
               try{
                 if(input.type==='lock') lockHand(game,actor,input.piles);
-                else if(input.type==='unlock'&&game.stage==='arrange') delete game.layouts[actor];
+                else if(input.type==='autoLock'||input.type==='expire'){
+                  const seatId=input.type==='autoLock'?actor:null;
+                  if(!autoLock(game,seatId,input.piles,Date.now())) return view();
+                }else if(input.type==='unlock'&&game.stage==='arrange'){
+                  if(game.arrangeEndsAt&&Date.now()>=game.arrangeEndsAt) throw new Error('排牌時間已到');
+                  delete game.layouts[actor];
+                }
                 else if(input.type==='reveal') revealHands(game,[actor],input.pile);
                 else if(input.type==='forceReveal'){
                   revealHands(game,input.player==null?game.players.map(player=>player.id):[input.player],input.pile);

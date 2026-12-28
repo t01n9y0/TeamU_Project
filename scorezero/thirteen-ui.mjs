@@ -1,5 +1,5 @@
-import {BONUS,CURRENT_SCORING,MAX_DECKS,MIDDLE_TYPES,MIN_HAND_SIZE,PILES,RANKS,SIZES,SUITS,checkLayout,deckCapacity,decksNeeded,defaultBonuses,evaluate,handLabel,minimumDeck,suggest} from './thirteen-engine.mjs';
-import {createTransport} from './thirteen-transport.mjs?v=beta19';
+import {AUTO_LOCK_GRACE_MS,BONUS,CURRENT_SCORING,DEFAULT_ARRANGE_SECONDS,MAX_DECKS,MIDDLE_TYPES,MIN_HAND_SIZE,PILES,RANKS,SIZES,SUITS,bonusLabel,checkLayout,deckCapacity,decksNeeded,defaultBonuses,evaluate,handLabel,minimumDeck,suggest} from './thirteen-engine.mjs?v=beta20';
+import {createTransport} from './thirteen-transport.mjs?v=beta20';
 
 const $=selector=>document.querySelector(selector);
 const table=$('#table');
@@ -16,9 +16,28 @@ const suitColors=['black','red','blue','green'];
 const suitNames=['黑桃','紅心','方塊','梅花'];
 const reducedMotion=matchMedia('(prefers-reduced-motion: reduce)');
 let model,settings,selectedPile=null,piles=blank(),layoutCheck=null,handRound='',settingsOpen=false,middleOpen=false,configuring=false,busy=false,noticeTimer;
+let serverClock=null,nextAutoAttempt=0,scoresRequest=0;
 let handSort='rank';
 try{ if(localStorage.getItem('scorezero-13-hand-sort')==='suit') handSort='suit'; }catch{}
 $('#return').href=returnURL;
+$('#closeRound').onclick=()=>{
+  if(!busy&&model?.game&&confirm('關閉這一局？本局分數不會入帳。')) void send('cancel');
+};
+$('#checkScores').onclick=async ()=>{
+  const dialog=$('#scoreDialog');
+  const body=$('#scoreDialogBody');
+  const request=++scoresRequest;
+  body.textContent='正在讀取分數…';
+  dialog.showModal();
+  try{
+    const players=await transport.readScores();
+    if(request!==scoresRequest) return;
+    body.innerHTML=players.length?[...players].sort((a,b)=>b.score-a.score).map(({name,score})=>
+      `<div class="score-row"><span>${esc(name)}</span><strong class="${scoreClass(score)}">${amount(score)} 點</strong></div>`).join(''):'目前沒有玩家';
+  }catch(error){
+    if(request===scoresRequest) body.textContent=error.message||'無法讀取分數';
+  }
+};
 
 function notice(text){
   clearTimeout(noticeTimer);
@@ -44,6 +63,7 @@ function initSettings(game){
     players:new Set(players.map(player=>player.id)),
     retainJackpot:game?.rules.retainJackpot??true,
     pointsPerUnit:game?.rules.pointsPerUnit??1,
+    arrangeSeconds:game?.rules.arrangeSeconds??DEFAULT_ARRANGE_SECONDS,
     deckMode:game?.rules.deckMode??'auto',
     deckCount:game?.rules.deckMode==='custom'?game.rules.deckCount:null,
     supplementalSuits:new Set(game?.rules.supplementalSuits),
@@ -52,8 +72,9 @@ function initSettings(game){
   };
 }
 
-function setModel(next){
+function setModel({serverNow,...next}){
   if(model&&next.revision<model.revision) return;
+  if(Number.isFinite(serverNow)) serverClock={time:serverNow,at:performance.now()};
   const hadModel=Boolean(model);
   const before=model?.game;
   if(model&&JSON.stringify({...model,revision:next.revision})===JSON.stringify(next)){
@@ -62,7 +83,7 @@ function setModel(next){
   }
   model=next;
   const game=model.game;
-  if(before?.id!==game?.id) configuring=false;
+  if(before?.id!==game?.id){configuring=false;nextAutoAttempt=0;}
   if(!settings) initSettings(game);
   if(before?.id!==game?.id||before?.me!==game?.me) loadDraft(game);
   if(game?.piles) piles=game.piles.map(pile=>[...pile]);
@@ -75,6 +96,28 @@ function setModel(next){
   render();
   if(before?.stage!==game?.stage) window.scrollTo(0,0);
   if(hadModel&&!configuring) animateUpdate(before,game);
+}
+
+function remainingTime(game){
+  if(!serverClock) return game.arrangeEndsAt-Date.now();
+  return game.arrangeEndsAt-serverClock.time-(performance.now()-serverClock.at);
+}
+
+function updateClock(){
+  const game=model?.game;
+  if(game?.stage!=='arrange'||!game.arrangeEndsAt) return;
+  const remaining=remainingTime(game);
+  const countdown=$('#arrangeClock');
+  if(countdown){
+    countdown.textContent=remaining>0?`剩 ${Math.ceil(remaining/1000)} 秒`:'時間到';
+    countdown.classList.toggle('urgent',remaining<=5000);
+  }
+  if(remaining>0||busy||Date.now()<nextAutoAttempt) return;
+  const type=remaining<=-AUTO_LOCK_GRACE_MS?'expire':game.me&&!game.piles?'autoLock':null;
+  if(!type) return;
+  nextAutoAttempt=Date.now()+1100;
+  const fields=type==='autoLock'&&judge(game.hand).valid?{piles}:{};
+  void send(type,fields);
 }
 
 function animateElements(elements,keyframes,duration,interval=0){
@@ -193,6 +236,9 @@ function setupHTML(){
       <div class="stake-setting"><label for="pointsPerUnit">每注點數</label>
         <input id="pointsPerUnit" name="pointsPerUnit" type="number" inputmode="numeric" min="1" max="999999" step="1"
           value="${settings.pointsPerUnit}" required><span>點</span></div>
+      <div class="stake-setting"><label for="arrangeSeconds">排牌時間</label>
+        <input id="arrangeSeconds" name="arrangeSeconds" type="number" inputmode="numeric" min="10" max="300" step="1"
+          value="${settings.arrangeSeconds}" required><span>秒</span></div>
       <p class="deck-summary small ${summary.valid?'':'error'}" id="deckCount" role="status">${summary.text}</p>
     </section>
     <details id="bonusSettings" class="panel accordion bonus-settings" ${settingsOpen?'open':''}><summary>打槍與特殊加分</summary>
@@ -330,10 +376,10 @@ function duelPiles(pair,names,side){
   return pair.piles.map((pile,i)=>{
     const winner=pile.winner?esc(names.get(pile.winner))+'勝':'平手';
     const awards=pile.awards?.map(({id,bonus,points})=>
-      `<li>${esc(names.get(id))} · ${BONUS[bonus]?.[0]??'同花順'} ${amount(points)} 注</li>`).join('');
+      `<li>${esc(names.get(id))} · ${bonusLabel(bonus,i)} ${amount(points)} 注</li>`).join('');
     const score=signed(pile.score,side);
     return `<div class="score-row">
-      <div><span>${PILES[i]} · ${winner}${pile.bonus?' · '+(BONUS[pile.bonus]?.[0]??'同花順'):''}</span>
+      <div><span>${PILES[i]} · ${winner}${pile.bonus?' · '+bonusLabel(pile.bonus,i):''}</span>
         ${awards?`<ul class="score-awards muted small">${awards}</ul>`:''}
       </div>
       <strong class="${scoreClass(score)}">${amount(score)} 注</strong>
@@ -391,6 +437,8 @@ function render(){
   if(!model) return;
   const {game}=model;
   $('#room').textContent=model.roomName+' · 房號 '+model.code;
+  $('#checkScores').hidden=false;
+  $('#closeRound').hidden=!model.owner||!game||game.stage==='done'||configuring;
   if(!game||configuring){
     table.innerHTML=setupHTML();
     const details=$('#bonusSettings');
@@ -400,20 +448,22 @@ function render(){
   }else{
     const {deckCount,supplementalSuits,extraSuits,retainJackpot,handSize}=game.rules;
     const deckDescription=deckCount?`${describeDeck(deckCount,supplementalSuits??[])} · ${SUITS.length} 種花色`:`${SUITS.length+(extraSuits??0)} 種花色`;
-    const jackpot=`<div class="panel row round-panel"><div><h2>第 ${game.number} 局</h2>
+    const jackpot=`<div class="panel row round-panel"><div><div class="round-heading"><h2>第 ${game.number} 局</h2>
+      ${game.stage==='arrange'&&game.arrangeEndsAt?'<span class="count-pill arrange-clock" id="arrangeClock" role="timer"></span>':''}</div>
       <p class="small round-deck">${deckDescription}${handSize?` · 每人 ${handSize} 張`:''} · 每注 ${game.rules.pointsPerUnit??1} 點</p>
       <p class="small muted">彩金點數 ${RANKS[game.jackpot.rank]} · ${retainJackpot?'彩金牌放回':'彩金牌移出'}</p></div>
       ${cardHTML(game.jackpot,false,true)}</div>`;
     const play=game.stage==='done'?resultHTML(game):game.stage==='reveal'?revealHTML(game):arrangeHTML(game);
-    table.innerHTML=jackpot+play+
-      (model.owner&&game.stage!=='done'?'<div class="controls"><button class="button secondary" data-action="cancel">取消本局</button></div>':'');
+    table.innerHTML=jackpot+play;
   }
   reflectBusy();
+  updateClock();
 }
 
 function reflectBusy(){
   table.toggleAttribute('aria-busy',busy);
   if(busy) table.setAttribute('aria-busy','true');
+  $('#closeRound').disabled=busy;
   for(const button of table.querySelectorAll('button[data-action]')){
     if(busy) button.setAttribute('aria-disabled','true');
     else button.removeAttribute('aria-disabled');
@@ -463,6 +513,7 @@ table.addEventListener('input',event=>{
   }
   if(control.name==='retainJackpot') settings.retainJackpot=control.checked;
   if(control.name==='pointsPerUnit') settings.pointsPerUnit=control.valueAsNumber;
+  if(control.name==='arrangeSeconds') settings.arrangeSeconds=control.valueAsNumber;
   if(control.name==='fillBots') settings.fillBots=control.checked;
   if(control.name==='deckMode'){
     settings.deckMode=control.value;
@@ -503,8 +554,8 @@ table.addEventListener('invalid',event=>{
 table.addEventListener('submit',event=>{
   event.preventDefault();
   if(!deckSummary().valid) return;
-  const {players,fillBots,retainJackpot,pointsPerUnit,deckMode,deckCount,supplementalSuits,middleMode,middleExtra,middleScores,bonuses}=settings;
-  void send('deal',{players:[...players],fillBots,rules:{retainJackpot,pointsPerUnit,deckMode,deckCount,supplementalSuits:[...supplementalSuits],
+  const {players,fillBots,retainJackpot,pointsPerUnit,arrangeSeconds,deckMode,deckCount,supplementalSuits,middleMode,middleExtra,middleScores,bonuses}=settings;
+  void send('deal',{players:[...players],fillBots,rules:{retainJackpot,pointsPerUnit,arrangeSeconds,deckMode,deckCount,supplementalSuits:[...supplementalSuits],
     middleMode,middleExtra,middleScores,bonuses}});
 });
 
@@ -545,7 +596,8 @@ table.addEventListener('click',event=>{
   }
   const action=button.dataset.action;
   if(action==='suggest'||action==='clear'){
-    piles=action==='suggest'?suggest(model.game.hand,model.game.rules.scoring===CURRENT_SCORING):blank();
+    const {hand,rules,jackpot}=model.game;
+    piles=action==='suggest'?suggest(hand,rules.scoring===CURRENT_SCORING,{jackpot:jackpot.rank,rules}):blank();
     selectedPile=null;
     layoutCheck=null;
     saveDraft();
@@ -556,7 +608,6 @@ table.addEventListener('click',event=>{
   if(action==='unlock') void send('unlock');
   if(action==='reveal'||action==='settle') void send(action);
   if(action==='forceReveal') void send(action,{player:button.dataset.player});
-  if(action==='cancel'&&confirm('取消這一局？本局分數不會入帳。')) void send('cancel');
   if(action==='next'){
     initSettings(model.game);
     configuring=true;
@@ -567,6 +618,7 @@ table.addEventListener('click',event=>{
 });
 
 if(transport){
+  window.setInterval(updateClock,250);
   const open=new URLSearchParams(location.search).get('open')==='1';
   if(open){
     transport.send({type:'open'}).then(data=>{

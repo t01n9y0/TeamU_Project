@@ -33,6 +33,18 @@ button, a, summary, label:has(input[type=checkbox]) { -webkit-tap-highlight-colo
   margin-bottom: 21px;
   border-bottom: 1px solid var(--border);
 }
+.bar-actions,.round-heading { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; }
+.bar-actions { justify-content: flex-end; }
+.button.close-round { color: #ffd2d9; border-color: #8c5661; background: #35262e; }
+.arrange-clock { font-weight: 720; }
+.arrange-clock.urgent { color: #ffd2d9; border-color: #ad6876; background: #3a2630; }
+.score-dialog {
+  width: min(440px,calc(100% - 24px)); max-height: min(78dvh,650px); overflow: auto;
+  color: inherit; background: var(--surface); border: 1px solid var(--border);
+  border-radius: var(--radius); padding: 16px; box-shadow: var(--shadow); overscroll-behavior: contain;
+}
+.score-dialog::backdrop { background: #071415c7; }
+#scoreDialogBody { margin-top: 14px; }
 h1, h2, h3, h4, p { margin: 0; }
 h1 { font-size: clamp(37px, 8vw, 60px); line-height: 1.15; margin: 4px 0 7px; font-weight: 850; }
 h2 { font-size: clamp(20px, 3vw, 25px); line-height: 1.25; font-weight: 810; }
@@ -267,6 +279,9 @@ button.playing { cursor: pointer; touch-action: manipulation; transition: transf
   .shell { padding: 14px 10px 32px; }
   .bar { padding: 5px 0 13px; margin-bottom: 12px; }
   .bar .button { padding-inline: 9px; }
+  .bar { flex-wrap: wrap; }
+  .bar-actions { justify-content: flex-start; }
+  .bar-actions .button { min-height: 37px; }
   .panel, .felt { padding: 12px; margin-bottom: 10px; }
   .setup { gap: 10px; }
   .fields { grid-template-columns: repeat(2,minmax(0,1fr)); gap: 7px; }

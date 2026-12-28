@@ -1,6 +1,7 @@
 import {initializeApp} from 'https://www.gstatic.com/firebasejs/12.0.0/firebase-app.js';
-import {collection,doc,getDoc,getFirestore,onSnapshot,runTransaction} from 'https://www.gstatic.com/firebasejs/12.0.0/firebase-firestore.js';
-import {firebaseConfig} from './firebase-config.mjs?v=beta19';
+import {collection,doc,getDoc,getDocFromServer,getDocsFromServer,getFirestore,onSnapshot,runTransaction} from 'https://www.gstatic.com/firebasejs/12.0.0/firebase-firestore.js';
+import {firebaseConfig} from './firebase-config.mjs?v=beta20';
+import {calculateRoomScores} from './score-totals.mjs?v=beta20';
 
 const db=getFirestore(initializeApp(firebaseConfig));
 const asHex=bytes=>Array.from(bytes,number=>number.toString(16).padStart(2,'0')).join('');
@@ -83,5 +84,16 @@ export function createTransport(code){
     document.addEventListener('visibilitychange',()=>{if(!document.hidden) schedule();});
     window.addEventListener('pagehide',()=>{clearTimeout(retryRoom);clearTimeout(retrySeats);});
   }
-  return {send,watch};
+  async function readScores(){
+    const [players,records]=await Promise.all([
+      getDocsFromServer(seats),getDocsFromServer(collection(ref,'records'))
+    ]);
+    const room=(await getDocFromServer(ref)).data();
+    if(!room||room.closed) throw new Error('房間已關閉或不存在');
+    room.rawPlayers=players.docs.map(player=>({...player.data(),id:player.id}));
+    room.allRecords=records.docs.map(record=>record.data());
+    calculateRoomScores(room);
+    return room.players;
+  }
+  return {send,watch,readScores};
 }
